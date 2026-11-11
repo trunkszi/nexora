@@ -1,0 +1,11 @@
+{
+  "name": "nexora",
+  "version-semver": "0.1.0",
+  "description": "C++26 Sans-IO protocols and Proactor transport",
+  "dependencies": [
+    "uarch",
+    "uring",
+    "cares",
+    "aws-lc"
+  ]
+}
