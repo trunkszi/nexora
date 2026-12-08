@@ -1,394 +1,457 @@
-"""Bounded parallel clang-tidy checks against the selected compile database."""
+"""Run clang-tidy on selected compilation database entries."""
 
-import asyncio
 import json
 import re
 import shlex
 import subprocess
 import tempfile
-from dataclasses import dataclass, field
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+from itertools import islice
 from pathlib import Path
+from typing import Annotated, NamedTuple
 
 import typer
 
-from .cmd_build import ensure_configured
-from .config import PROJECT_ROOT
-from .preset import resolve_preset
-from .utils import CPP_EXTENSIONS, cpp_files, find_clang_tool, get_concurrency_budget
+from .cmd_build import _ensure_configured
+from .engine_contract import load_repo_spec
+from .preset import (
+    _COMPILER,
+    _DEBUG,
+    _DEV,
+    _DPDK,
+    _FULL,
+    _PRESET,
+    _RELWITHDEBINFO,
+    _SANITIZER,
+    _resolve_mode,
+)
+from .utils import (
+    _BUILD_DIR,
+    _JOBS,
+    _RECONFIGURE,
+    _TARGETS,
+    PROJECT_ROOT,
+    _cpp_files,
+    changed_cpp_files,
+    find_clang_tool,
+    get_build_concurrency,
+    parse_targets,
+    prepare_build_environment,
+    resolve_user_path,
+)
 
-DIAGNOSTIC_CHECK_RE = re.compile(r"(?:warning|error):\s+.*\[([^\],\s]+)(?:,[^\]]*)?\]\s*$")
-LOCATION_DIAG_RE = re.compile(
-    r"^([^:\n]+):(\d+):(\d+):\s+(warning|error):\s+(.*)\[([^\],\s]+)(?:,[^\]]*)?\]\s*$"
+_OBJECT_TARGET = re.compile(r"(?:^|[/\s])CMakeFiles/([^/\s]+)\.dir/")
+
+_REFLECTION_FLAGS = {"-freflection", "-freflection-latest"}
+_REFLECTION_MARKERS = re.compile(
+    r"\^\^|\[\[=|\[:|std::meta|define_static_|template for|blocks support disabled|"
+    r"'meta' file not found|reflection is only|meta/meta|expansion statements"
 )
-NOTE_LOCATION_RE = re.compile(r"^([^:\n]+):(\d+):(\d+):\s+note:\s+(.*)$")
-LOCATION_PREFIX_RE = re.compile(r"^[^:\n]+:\d+:\d+:\s+(?:warning|error|note):\s+")
-_DIRECT_REFLECTION_MARKERS = (
-    "^^",
-    "[[=",
-    "[:",
-    "std::meta",
-    "define_static_",
-    "template for",
-    "blocks support disabled",
-    "'meta' file not found",
-)
-_REFLECTION_SEED_MARKERS = (
-    *_DIRECT_REFLECTION_MARKERS,
-    "uarch::",
-)
-_DRIVER_ERROR_MARKERS = (
+_DRIVER_ERRORS = (
+    "unable to find compilation database",
+    "error while trying to load a compilation database",
+    "unable to handle compilation",
     "unknown argument:",
+    "no input files",
     "unsupported option",
     "no such file or directory",
-    "unable to find compilation database",
-    "Error while trying to load a compilation database",
-    "unable to handle compilation",
-    "no input files",
 )
-_REFLECTION_PROBE = "consteval bool Probe() { return ^^int == ^^int; }\nstatic_assert(Probe());\n"
+_DIAGNOSTIC = re.compile(
+    r"^(?:(.*?):(\d+):(\d+):\s+)?(?:[^:]+:\s+)?(fatal error|error|warning):\s+(.*)$"
+)
+_NOTE = re.compile(r"^(.*?):(\d+):\d+:\s+note:")
+_RULE = re.compile(r"\[([^\],\s]+)(?:,[^\]]*)?\]\s*$")
+_REDEFINITION = re.compile(r"\bredefinition of\b")
+_QUOTED = re.compile(r"'([^']+)'")
+_QUALIFIED = re.compile(r"\b[a-z_]\w*::[A-Za-z_]\w*")
+_QUOTED_IDENTIFIER = re.compile(r"[A-Z]\w*|(?:::)?[A-Za-z_]\w*(?:::[A-Za-z_]\w*)+")
+_DECLARATION_END = re.compile(r"\[\[.*?\]\]|([;{])", re.DOTALL)
+_SOURCE_GUTTER = re.compile(r"^\s*\d+\s*\|", re.MULTILINE)
+_DECLARATION = re.compile(
+    r"\b(?:class|struct|enum(?:\s+(?:class|struct))?|union|concept)\s*"
+    r"\[\[.*?\]\]\s*([A-Za-z_]\w*)"
+    r"|\busing\s+(?:::)?(?:[A-Za-z_]\w*::)*([A-Za-z_]\w*)",
+    re.DOTALL,
+)
+_MISSING_EXPORT = re.compile(r"\bno (?:member|type) named '([A-Za-z_]\w*)'")
+_CPP_KEYWORDS = (
+    "alignas alignof and and_eq asm auto bitand bitor bool break case catch char char8_t "
+    "char16_t char32_t class compl concept const consteval constexpr constinit const_cast "
+    "continue co_await co_return co_yield decltype default delete do double dynamic_cast "
+    "else enum explicit export extern false final float for friend goto if import inline int "
+    "long module mutable namespace new noexcept not not_eq nullptr operator or or_eq override "
+    "private protected public register reinterpret_cast requires return short signed sizeof "
+    "static static_assert static_cast struct switch template this thread_local throw true "
+    "try typedef typeid typename union unsigned using virtual void volatile wchar_t while xor xor_eq"
+)
+_COMMON_WORDS = frozenset({
+    "error", "warning", "const", "constexpr", "consteval", "static", "auto",
+    "bool", "char", "void", "type", "value", "name", "std",
+})
+_DECLARATION_KEYWORDS = _COMMON_WORDS | frozenset(_CPP_KEYWORDS.split())
+_GENERIC_DIRECTORIES = frozenset(
+    ("", ".", "include", "src", "tests", "benches", "core", "detail", "v1")
+)
 
 
-@dataclass
-class _DiagnosticBlock:
+class _TidyDiagnostic(NamedTuple):
     file: str
     line: int
     message: str
     header: str
-    lines: list[str] = field(default_factory=list)
-    notes: set[str] = field(default_factory=set)
+    evidence: str
+    notes: frozenset[str]
+    note_sites: frozenset[tuple[str, int]]
+    direct: bool
 
-    def body(self) -> str:
-        return "\n".join(LOCATION_PREFIX_RE.sub("", line) for line in self.lines)
+
+def _diagnostic_blocks(output):
+    current = []
+    for line in output.splitlines():
+        if _DIAGNOSTIC.match(line):
+            if current:
+                yield current
+            current = [line]
+        elif current:
+            current.append(line)
+    if current:
+        yield current
 
 
-def _verify_tidy_config(tool: str) -> None:
-    result = subprocess.run(
-        [tool, "--verify-config"],
+def _is_poison_candidate(name):
+    return (
+        len(name) >= 4
+        and _QUOTED_IDENTIFIER.fullmatch(name) is not None
+        and name.lower() not in _DECLARATION_KEYWORDS
+    )
+
+
+def _declared_symbols(text):
+    text = _SOURCE_GUTTER.sub("", text)
+    # Braces inside an annotation do not end the declaration.
+    end = next((m.start() for m in _DECLARATION_END.finditer(text) if m[1]), len(text))
+    return {
+        name
+        for annotated, alias in _DECLARATION.findall(text[:end])
+        if _is_poison_candidate(name := annotated or alias)
+    }
+
+
+def _reflection_symbols(by_file, reflection_files):
+    symbols = set()
+    for file in reflection_files:
+        source = Path(file)
+        stem = "".join(part.capitalize() for part in source.stem.split("_") if part)
+        if len(stem) >= 4:
+            symbols.add(stem)
+        if source.parent.name not in _GENERIC_DIRECTORIES:
+            symbols.add(f"{source.parent.name}::")
+        for block in by_file[file]:
+            if block.direct:
+                symbols.update(_declared_symbols(block.evidence))
+                path = PROJECT_ROOT / source
+                if path.is_file():
+                    start = max(0, block.line - 1)
+                    with path.open(errors="replace") as stream:
+                        declaration = "".join(islice(stream, start, start + 12))
+                    symbols.update(_declared_symbols(declaration))
+            symbols.update(_QUALIFIED.findall(block.evidence))
+            for quoted in _QUOTED.findall(block.evidence):
+                if quoted.lower() not in _COMMON_WORDS and _QUOTED_IDENTIFIER.fullmatch(
+                    quoted
+                ):
+                    symbols.add(quoted)
+                symbols.update(_QUALIFIED.findall(quoted))
+    return symbols
+
+
+def _symbol_pattern(symbols):
+    patterns = [
+        re.escape(symbol) + ("" if symbol.endswith("::") else r"(?!\w)")
+        for symbol in sorted(symbols)
+    ]
+    return re.compile(r"(?<!\w)(?:" + "|".join(patterns) + ")") if patterns else None
+
+
+def _tidy_failure(status, output, *, capable):
+    """Return the diagnostics that prevent admitting this run."""
+    if status < 0 or any(marker in output.lower() for marker in _DRIVER_ERRORS):
+        return output or f"clang-tidy exited {status}"
+
+    if capable:
+        return (
+            (output or f"clang-tidy exited {status}")
+            if status or next(_diagnostic_blocks(output), None)
+            else ""
+        )
+
+    blocks = []
+    by_file = {}
+    direct_lines = {}
+    for header, *detail in _diagnostic_blocks(output):
+        file, number, _, severity, message = _DIAGNOSTIC.match(header).groups()
+        check = _RULE.search(message)
+        if (
+            not file
+            or (check and not check[1].startswith("clang-diagnostic-"))
+            or (severity == "fatal error" and "'meta' file not found" not in message)
+            or _REDEFINITION.search(message)
+        ):
+            return header
+        evidence = "\n".join(
+            [message, *(line for line in detail if not _NOTE.match(line))]
+        )
+        direct = bool(_REFLECTION_MARKERS.search(evidence))
+        line = int(number)
+        if direct:
+            direct_lines.setdefault(file, []).append(line)
+        note_sites = frozenset(
+            (note[1], int(note[2])) for entry in detail if (note := _NOTE.match(entry))
+        )
+        notes = frozenset(path for path, _ in note_sites)
+        block = _TidyDiagnostic(
+            file, line, message, header, evidence, notes, note_sites, direct
+        )
+        by_file.setdefault(file, []).append(block)
+        blocks.append(block)
+
+    if not direct_lines:
+        if blocks:
+            return "\n".join(block.header for block in blocks)
+        return (output or f"clang-tidy exited {status}") if status else ""
+
+    # clang-tidy's header filter can hide instantiation notes. Follow visible
+    # notes to a fixed point, then use symbols named by those diagnostics.
+    reflection_files = set(direct_lines)
+    while related := {
+        file
+        for file, group in by_file.items()
+        if file not in reflection_files
+        and any(block.notes & reflection_files for block in group)
+    }:
+        reflection_files.update(related)
+    symbols = _reflection_symbols(by_file, reflection_files)
+    poisoned = _symbol_pattern(symbols)
+    # A failed re-export can hide the original declaration from its callers.
+    while (
+        exports := {
+            match[1]
+            for block in blocks
+            if (
+                block.file in reflection_files
+                or block.notes & reflection_files
+                or (poisoned is not None and poisoned.search(block.evidence))
+            )
+            and (match := _MISSING_EXPORT.search(block.message))
+            and _is_poison_candidate(match[1])
+        }
+        - symbols
+    ):
+        symbols.update(exports)
+        poisoned = _symbol_pattern(symbols)
+
+    # The declaration and its consteval initializer can be reported at different
+    # columns or in either order. Later checks cite the declaration in a note.
+    constant_blocks = [
+        block for block in blocks if "constant expression" in block.message
+    ]
+    constant_expression_lines = {
+        (block.file, block.line)
+        for block in constant_blocks
+        if (
+            block.file in reflection_files
+            or block.notes & reflection_files
+            or (poisoned is not None and poisoned.search(block.evidence))
+        )
+    }
+    while propagated := {
+        (block.file, block.line)
+        for block in constant_blocks
+        if (block.file, block.line) not in constant_expression_lines
+        and block.note_sites & constant_expression_lines
+    }:
+        constant_expression_lines.update(propagated)
+
+    unsuppressed = []
+    for block in blocks:
+        named = poisoned is not None and poisoned.search(block.evidence)
+        constant_expression = "constant expression" in block.message
+        line_site = block.file, block.line
+        if (
+            block.file not in reflection_files
+            and not block.notes & reflection_files
+            and not named
+            and not (constant_expression and line_site in constant_expression_lines)
+        ) or (
+            "undeclared identifier" in block.message
+            and not block.direct
+            and not named
+            and not any(
+                0 <= block.line - anchor <= 30
+                for anchor in direct_lines.get(block.file, ())
+            )
+        ):
+            unsuppressed.append(block.header)
+    return "\n".join(unsuppressed)
+
+
+def _run_tidy(tool, arguments, env):
+    return subprocess.run(
+        [tool, *arguments],
         cwd=PROJECT_ROOT,
+        env=env,
         text=True,
-        capture_output=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
         check=False,
     )
-    if result.returncode != 0:
-        raise RuntimeError(f"clang-tidy configuration check failed:\n{result.stdout}{result.stderr}")
 
 
-def supports_reflection(tool: str) -> bool:
-    """True when clang-tidy accepts a consteval function that uses the reflection operator."""
-    probe_root = PROJECT_ROOT / "build" / "tidy-probes"
-    probe_root.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="tidy-probe-", dir=probe_root) as temporary:
-        probe = Path(temporary) / "probe.cc"
-        probe.write_text(_REFLECTION_PROBE)
-        for flag in ("-freflection", "-freflection-latest"):
-            result = subprocess.run(
-                [tool, str(probe), "--", "-std=c++26", flag],
-                cwd=temporary,
-                text=True,
-                capture_output=True,
-                check=False,
+def _supports_reflection(tool, directory, env):
+    probe = directory / "reflection.cc"
+    probe.write_text("[[maybe_unused]] constexpr auto type = ^^int;\n")
+    for flag in ("-freflection", "-freflection-latest"):
+        result = _run_tidy(tool, [probe, "--", "-std=c++26", flag], env)
+        if result.returncode < 0:
+            raise RuntimeError(
+                result.stdout or f"clang-tidy probe exited {result.returncode}"
             )
-            if result.returncode == 0:
-                return True
-        return False
-
-
-def _unique_lines(lines: list[str]) -> list[str]:
-    return list(dict.fromkeys(lines))
-
-
-def _parse_clang_diagnostic_blocks(output: str) -> tuple[list[_DiagnosticBlock], list[str]]:
-    blocks: list[_DiagnosticBlock] = []
-    unlocated: list[str] = []
-    current: _DiagnosticBlock | None = None
-    for line in output.splitlines():
-        location = LOCATION_DIAG_RE.match(line)
-        if location:
-            if current is not None:
-                blocks.append(current)
-            check_name = location.group(6)
-            if check_name.startswith("clang-diagnostic-"):
-                current = _DiagnosticBlock(
-                    file=location.group(1),
-                    line=int(location.group(2)),
-                    message=location.group(5),
-                    header=line,
-                    lines=[line],
-                )
-            else:
-                current = None
-            continue
-        check = DIAGNOSTIC_CHECK_RE.search(line)
-        if check:
-            if current is not None:
-                blocks.append(current)
-                current = None
-            if check.group(1).startswith("clang-diagnostic-"):
-                unlocated.append(line)
-            continue
-        if current is not None:
-            current.lines.append(line)
-            note = NOTE_LOCATION_RE.match(line)
-            if note:
-                current.notes.add(note.group(1))
-    if current is not None:
-        blocks.append(current)
-    return blocks, unlocated
-
-
-def _classify_clang_diagnostics(output: str) -> tuple[bool, list[str]]:
-    if any(marker in output for marker in _DRIVER_ERROR_MARKERS):
-        return False, [line for line in output.splitlines() if line.strip()]
-    blocks, unlocated = _parse_clang_diagnostic_blocks(output)
-    if unlocated:
-        return False, unlocated
-    by_file: dict[str, list[_DiagnosticBlock]] = {}
-    direct_lines: dict[str, list[int]] = {}
-    for block in blocks:
-        by_file.setdefault(block.file, []).append(block)
-        if any(marker in block.body() for marker in _DIRECT_REFLECTION_MARKERS):
-            direct_lines.setdefault(block.file, []).append(block.line)
-    if not direct_lines:
-        return False, [block.header for block in blocks]
-    reflection_files: set[str] = set()
-    for file_path, file_blocks in by_file.items():
-        first_body = file_blocks[0].body()
-        if any(marker in first_body for marker in _REFLECTION_SEED_MARKERS):
-            reflection_files.add(file_path)
-    changed = True
-    while changed:
-        changed = False
-        for file_path, file_blocks in by_file.items():
-            if file_path not in reflection_files and (file_blocks[0].notes & reflection_files):
-                reflection_files.add(file_path)
-                changed = True
-    unsuppressed: list[str] = []
-    for block in blocks:
-        if block.file not in reflection_files:
-            unsuppressed.append(block.header)
-            continue
-        if "undeclared identifier" in block.message:
-            anchors = direct_lines.get(block.file, [])
-            if not any(0 <= block.line - anchor <= 30 for anchor in anchors):
-                unsuppressed.append(block.header)
-    return bool(blocks and not unsuppressed), unsuppressed
-
-
-def _actionable_fatal_lines(output: str) -> list[str]:
-    """Fatal diagnostics other than the P2996 standard-library header miss."""
-    lines = []
-    for line in output.splitlines():
-        if "fatal error:" not in line or "'meta' file not found" in line:
-            continue
-        lines.append(line)
-    return lines
-
-
-def run_tidy(
-    returncode: int | None, output: str, *, fallback: bool, compiler_verified: bool = False
-) -> tuple[bool, str]:
-    """Classify one clang-tidy result.
-
-    Fallback mode drops a positive status when every clang frontend diagnostic
-    is explained by P2996 reflection or its cascade in the same file/note chain.
-    Named clang-tidy checks, driver errors, tool crashes, and other fatal errors still fail.
-    A successful project-compiler syntax check can verify otherwise unclassified
-    frontend cascades only when the output contains a direct reflection diagnostic.
-    """
-    if not fallback:
-        failed = returncode not in (0, None) or "fatal error:" in output
-        return failed, output
-    filtered = _unique_lines(_extract_non_clang_diagnostics(output))
-    fatals = _unique_lines(_actionable_fatal_lines(output))
-    reflection_blocks, raw_unsuppressed = _classify_clang_diagnostics(output)
-    unsuppressed = _unique_lines(raw_unsuppressed)
-    has_reflection = reflection_blocks or (
-        "'meta' file not found" in output and not fatals and not unsuppressed
-    )
-    if (
-        compiler_verified
-        and any(marker in output for marker in _DIRECT_REFLECTION_MARKERS)
-        and not any(marker in output for marker in _DRIVER_ERROR_MARKERS)
-    ):
-        unsuppressed = []
-        has_reflection = True
-    negative = returncode is not None and returncode < 0
-    positive = returncode is not None and returncode > 0
-    if negative or filtered or fatals or unsuppressed or (positive and not has_reflection):
-        shown = _unique_lines([*filtered, *fatals, *unsuppressed])
-        return True, "\n".join(shown) if shown else output
-    return False, ""
-
-
-def _extract_non_clang_diagnostics(output: str) -> list[str]:
-    findings: list[str] = []
-    for line in output.splitlines():
-        match = DIAGNOSTIC_CHECK_RE.search(line)
-        if match:
-            check_name = match.group(1)
-            if not check_name.startswith("clang-diagnostic-"):
-                findings.append(line)
-    return findings
-
-
-def _syntax_only_arguments(arguments: list[str]) -> list[str]:
-    result = []
-    skip = False
-    for argument in arguments:
-        if skip:
-            skip = False
-            continue
-        if argument in {"-o", "-MF", "-MT", "-MQ"}:
-            skip = True
-        elif argument not in {"-c", "-MD", "-MMD"}:
-            result.append(argument)
-    if result and Path(result[0]).name == "ccache":
-        result.pop(0)
-    return [*result, "-fsyntax-only"]
-
-
-async def _check_all(commands, jobs, out, *, p2996_capable: bool = True, native_commands=None):
-    limit = asyncio.Semaphore(jobs)
-
-    async def check(command):
-        async with limit:
-            process = await asyncio.create_subprocess_exec(
-                *command, cwd=PROJECT_ROOT, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
-            )
-            stdout, stderr = await process.communicate()
-            combined = stdout.decode(errors="replace") + stderr.decode(errors="replace")
-            if p2996_capable:
-                failed, display = run_tidy(process.returncode, combined, fallback=False)
-            else:
-                failed, display = run_tidy(process.returncode, combined, fallback=True)
-                native = (native_commands or {}).get(command[1])
-                if (
-                    native
-                    and not _extract_non_clang_diagnostics(combined)
-                    and any(marker in combined for marker in _DIRECT_REFLECTION_MARKERS)
-                    and not any(marker in combined for marker in _DRIVER_ERROR_MARKERS)
-                    and not _actionable_fatal_lines(combined)
-                ):
-                    arguments, directory = native
-                    compiler = await asyncio.create_subprocess_exec(
-                        *arguments,
-                        cwd=directory,
-                        stdout=asyncio.subprocess.PIPE,
-                        stderr=asyncio.subprocess.PIPE,
-                    )
-                    native_stdout, native_stderr = await compiler.communicate()
-                    out.emit(
-                        "command",
-                        shlex.join(arguments),
-                        exit_code=compiler.returncode,
-                        stdout=native_stdout.decode(errors="replace"),
-                        stderr=native_stderr.decode(errors="replace"),
-                    )
-                    if compiler.returncode == 0 and "warning:" not in native_stderr.decode(errors="replace"):
-                        failed, display = run_tidy(
-                            process.returncode, combined, fallback=True, compiler_verified=True
-                        )
-                    else:
-                        failed = True
-                        display += (
-                            "\n"
-                            + native_stdout.decode(errors="replace")
-                            + native_stderr.decode(errors="replace")
-                        )
-            out.emit(
-                "command",
-                shlex.join(command),
-                exit_code=1 if failed else 0,
-                stdout=display if not p2996_capable else stdout.decode(errors="replace"),
-                stderr="" if not p2996_capable else stderr.decode(errors="replace"),
-            )
-            if out.fmt == "text" and display:
-                out.console.print(display, markup=False)
-            return 1 if failed else 0
-
-    codes = await asyncio.gather(*(check(command) for command in commands))
-    if any(codes):
-        raise RuntimeError("clang-tidy checks failed")
+        if result.returncode == 0 and "fatal error:" not in result.stdout:
+            return True
+    return False
 
 
 def tidy_cmd(
     ctx: typer.Context,
-    paths: list[str] | None = typer.Argument(None, help="Source files or directories to process"),
-    debug: bool = typer.Option(False, "-d", "--debug", help="Use the debug preset"),
-    dev: bool = typer.Option(
-        False, "-dev", "--dev", "--development", help="Use a development build with sanitizers"
-    ),
-    compiler: str = typer.Option(
-        "clang",
-        "-c",
-        "--compiler",
-        help="Compiler toolchain (clang, gcc, musl-clang, musl-gcc, clang-glibc, gcc-glibc, clang-musl, gcc-musl)",
-    ),
-    sanitizer: str = typer.Option(
-        "asan-ubsan", "-s", "--sanitizer", help="Sanitizer for --dev builds (asan-ubsan)"
-    ),
-    preset: str | None = typer.Option(
-        None,
-        "--preset",
-        help="Explicit CMake preset override (e.g. clang-glibc-release, gcc-glibc-release, clang-musl-release, gcc-musl-release)",
-    ),
-    jobs: int | None = typer.Option(
-        None, "-j", "--jobs", min=1, help="Maximum parallel build or analysis jobs"
-    ),
-    verbose: bool = typer.Option(False, "-v", "--verbose", help="Show verbose command output"),
+    paths: Annotated[list[str] | None, typer.Argument()] = None,
+    target: _TARGETS = None,
+    build_dir: _BUILD_DIR = None,
+    preset: _PRESET = None,
+    compiler: _COMPILER = None,
+    debug: _DEBUG = False,
+    dev: _DEV = False,
+    sanitizer: _SANITIZER = "asan-ubsan",
+    relwithdebinfo: _RELWITHDEBINFO = False,
+    full: _FULL = False,
+    dpdk: _DPDK = False,
+    parallel: _JOBS = None,
+    all_targets: bool = typer.Option(False, "--all"),
+    incremental: bool = typer.Option(False, "--incremental"),
+    fix: bool = typer.Option(False, "--fix"),
+    reconfigure: _RECONFIGURE = False,
 ):
-    """Run clang-tidy in parallel; reflection flags are adapted in a temporary database."""
-    tool = find_clang_tool("clang-tidy")
-    if not tool:
-        raise ValueError("clang-tidy is unavailable; install a reflection-capable version or add it to PATH")
-    _verify_tidy_config(tool)
-    p2996_capable = supports_reflection(tool)
-    name = resolve_preset(debug, dev, compiler, sanitizer, preset=preset)
-    directory = Path(ensure_configured(name, ctx.obj)).resolve()
-    project_root = PROJECT_ROOT.resolve()
-    database = json.loads((directory / "compile_commands.json").read_text())
-    selected = set(cpp_files(paths)) if paths else None
-    def _is_negative_tu(path: Path) -> bool:
-        return "compile_fail" in path.parts or path.stem.endswith("_compile_fail")
-
-    explicit_negative = any(_is_negative_tu(Path(path).resolve()) for path in (paths or []))
-    files = set()
-    native_commands = {}
-    stripped_flags = {"-freflection-latest"} if p2996_capable else {"-freflection-latest", "-freflection"}
-    for entry in database:
-        source = (Path(entry["directory"]) / entry["file"]).resolve()
-        if _is_negative_tu(source) and not explicit_negative:
-            continue
-        if selected is None:
-            if (
-                not source.is_relative_to(project_root)
-                or source.is_relative_to(directory)
-                or "_deps" in source.parts
-                or source.suffix not in CPP_EXTENSIONS
-            ):
-                continue
-            files.add(source)
-        elif source in selected:
-            files.add(source)
-        arguments = entry.get("arguments") or shlex.split(entry.pop("command"))
-        native_commands[str(source)] = (_syntax_only_arguments(arguments), entry["directory"])
-        entry["arguments"] = [arg for arg in arguments if arg not in stripped_flags]
-    if not files:
-        raise ValueError("No requested translation units appear in compile_commands.json")
-    extra_args = (
-        ["--extra-arg=-freflection", "--warnings-as-errors=*"]
-        if p2996_capable
-        else ["--extra-arg=-D__is_consteval_only(...)=false"]
-    )
-    with tempfile.TemporaryDirectory(prefix="tidy-", dir=directory) as temporary:
-        (Path(temporary) / "compile_commands.json").write_text(json.dumps(database))
-        commands = [[tool, str(file), "-p", temporary, *extra_args] for file in sorted(files)]
-        asyncio.run(
-            _check_all(
-                commands,
-                jobs or get_concurrency_budget(),
-                ctx.obj,
-                p2996_capable=p2996_capable,
-                native_commands=native_commands,
-            )
+    """Analyze translation units selected by paths or targets."""
+    targets = parse_targets(target)
+    if not any((targets, paths, incremental, all_targets)):
+        raise ValueError("Select source paths, -t targets, --incremental, or --all")
+    if all_targets and any((paths, targets, incremental)):
+        raise ValueError("Choose paths, -t targets, or --incremental, or --all")
+    spec = load_repo_spec()
+    path_set = {p.resolve() for p in _cpp_files(paths)} if paths else set()
+    changed = None
+    if incremental:
+        roots = (
+            [resolve_user_path(path) for path in paths]
+            if paths
+            else [
+                PROJECT_ROOT / name
+                for name in spec.format_roots
+                if (PROJECT_ROOT / name).is_dir()
+            ]
         )
+        changed = set(changed_cpp_files(roots))
+        if not changed:
+            ctx.obj.info("No changed C++ files found")
+            return
+    name = _resolve_mode(
+        spec, compiler, preset, debug, dev, sanitizer, relwithdebinfo, full, dpdk
+    )
+    directory = _ensure_configured(
+        name, ctx.obj, spec, build_dir=build_dir, reconfigure=reconfigure
+    )
+    database = directory / "compile_commands.json"
+    if not database.is_file():
+        raise ValueError(f"Compilation database does not exist: {database}")
+    explicit_files = {
+        path for value in paths or () if (path := resolve_user_path(value)).is_file()
+    }
+    root = PROJECT_ROOT.resolve()
+    matched_targets = set()
+    selected = []
+    for entry in json.loads(database.read_text()):
+        source = (Path(entry["directory"]) / entry["file"]).resolve()
+        if not source.is_relative_to(root):
+            continue
+        parts = set(source.relative_to(root).parts)
+        if parts & {"build", "_deps", "vcpkg_installed"}:
+            continue
+        owner = _OBJECT_TARGET.search(
+            entry.get("output") or entry.get("command") or " ".join(entry["arguments"])
+        )
+        owner_name = owner[1] if owner else None
+        if (paths and source not in path_set) or (
+            changed is not None and source not in changed
+        ):
+            continue
+        if targets and owner_name not in targets:
+            continue
+        if source not in explicit_files and (
+            parts & {"negative", "compile_fail"}
+            or source.stem.endswith("_compile_fail")
+        ):
+            continue
+        if owner_name:
+            matched_targets.add(owner_name)
+        selected.append((source, entry))
+    if not incremental and (missing := set(targets) - matched_targets):
+        raise ValueError(f"No translation units for: {', '.join(sorted(missing))}")
+    if not selected:
+        if incremental:
+            ctx.obj.info("No changed translation units selected")
+            return
+        raise ValueError("No translation units selected")
+    tool = find_clang_tool("clang-tidy", spec)
+    if tool is None:
+        raise ValueError("clang-tidy is unavailable")
+    sources = sorted({source for source, _ in selected})
+    jobs = 1 if fix else min(get_build_concurrency(spec, parallel), len(sources))
+    env = prepare_build_environment(directory, spec, name)
+    env["OMP_NUM_THREADS"] = "1" if fix or jobs > 1 else str(parallel or 1)
+    ctx.obj.run_command([tool, "--verify-config"], cwd=PROJECT_ROOT, env=env)
+    with tempfile.TemporaryDirectory(prefix="tidy-", dir=directory) as temporary:
+        scratch = Path(temporary)
+        capable = _supports_reflection(tool, scratch, env)
+        removed = {"-freflection-latest"} if capable else _REFLECTION_FLAGS
+        extra = (
+            ["--extra-arg=-freflection", "--warnings-as-errors=*"]
+            if capable
+            else ["--extra-arg=-D__is_consteval_only(...)=false"]
+        )
+        commands = []
+        for _, entry in selected:
+            command = dict(entry)
+            original = command.pop("command", "")
+            arguments = command.get("arguments") or shlex.split(original)
+            command["arguments"] = [flag for flag in arguments if flag not in removed]
+            commands.append(command)
+        (scratch / database.name).write_text(json.dumps(commands))
+        tidy_extra = [*extra, *(("--fix",) if fix else ())]
+
+        def run(source):
+            return _run_tidy(tool, [source, "-p", scratch, *tidy_extra], env)
+
+        with ExitStack() as stack:
+            if jobs > 1:
+                workers = stack.enter_context(ThreadPoolExecutor(max_workers=jobs))
+                results = workers.map(run, sources)
+            else:
+                results = map(run, sources)
+            for source, result in zip(sources, results, strict=True):
+                ctx.obj.info(f"Checking {source}")
+                if failure := _tidy_failure(
+                    result.returncode, result.stdout, capable=capable
+                ):
+                    raise RuntimeError(f"clang-tidy failed for {source}:\n{failure}")
+        if not capable:
+            ctx.obj.warning("Excluded P2996 diagnostics unsupported by clang-tidy")

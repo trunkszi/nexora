@@ -1,3 +1,3 @@
-"""Unified build and verification CLI for nexora."""
+"""Shared development commands."""
 
-__version__ = "0.1.0"
+__all__: tuple[str, ...] = ()

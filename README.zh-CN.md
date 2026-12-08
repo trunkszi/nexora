@@ -20,17 +20,14 @@ HTTP/2、TLS 1.3、WebSocket 与字节传输。
 - Linux x86-64
 - 支持 P2996 静态反射的 C++26 编译器（Clang 或 GCC）
 - CMake 4.0+、Ninja 与 AWS-LC
+- `./do` 命令需要 uv
 - 依赖通过 vcpkg manifest 模式及用户配置的 `VCPKG_OVERLAY_PORTS` 叠加端口
   解析。
 
 ### 配置与定向构建
 
 ```sh
-cmake --preset clang-glibc-release
-cmake --build build/clang-glibc-release \
-  --target nexora_smoke_test --parallel 2
-ctest --test-dir build/clang-glibc-release \
-  -R '^nexora_smoke_test$' --output-on-failure --no-tests=error
+./do test -t nexora_smoke_test --preset clang-glibc-debug -j 2
 ```
 
 ### 最小 `HttpClient` 示例
@@ -134,44 +131,34 @@ nexora::HttpServer server(adapter.Bind());
 
 ## 开发与定向验证
 
-单目标调试与受影响目标子集验证均应使用定向 `--target` 构建与精确锚定
-`-R` 过滤的 CTest 命令：
+使用 `./do` 按目标执行本地构建和测试，用预设选择工具链与构建模式。
 
 ```sh
-# 配置 ASan + UBSan 预设
-cmake --preset clang-glibc-asan-ubsan
+# 运行单个单元测试
+./do test -t bytes_headers_tests --preset clang-glibc-asan-ubsan -j 2
 
-# 单目标调试：构建并运行单个单元测试目标
-cmake --build build/clang-glibc-asan-ubsan \
-  --target bytes_headers_tests --parallel 2
-ctest --test-dir build/clang-glibc-asan-ubsan \
-  -R '^bytes_headers_tests$' --output-on-failure --no-tests=error
+# 运行受影响的测试子集和编译失败契约
+./do test -t bytes_headers_tests -t nexora_uri_test -t http_client_test \
+  --preset clang-glibc-asan-ubsan -j 2
+./do test -t nexora_invalid_header_name_compile_fail \
+  --preset clang-glibc-asan-ubsan -j 2
 
-# 受影响目标子集验证：构建并运行相关目标及编译失败契约测试
-cmake --build build/clang-glibc-asan-ubsan \
-  --target bytes_headers_tests nexora_uri_test http_client_test --parallel 2
-ctest --test-dir build/clang-glibc-asan-ubsan \
-  -R '^(bytes_headers_tests|nexora_uri_test|http_client_test)$' \
-  --output-on-failure --no-tests=error -j 2
-ctest --test-dir build/clang-glibc-asan-ubsan \
-  -R '^nexora_invalid_header_name_compile_fail$' \
-  --output-on-failure --no-tests=error
-
-# 构建并运行自包含回环示例
-cmake --build build/clang-glibc-asan-ubsan \
-  --target unified_gateway_server --parallel 2
-ctest --test-dir build/clang-glibc-asan-ubsan \
+# 构建并运行回环示例
+./do build -t unified_gateway_server --preset clang-glibc-asan-ubsan -j 2
+ctest --preset clang-glibc-asan-ubsan \
   -R '^unified_gateway_server_loopback$' --output-on-failure --no-tests=error
 
-# 对修改文件执行定向格式检查与静态分析
-clang-format --dry-run --Werror \
-  include/nexora/http/headers.hpp tests/unit/http/headers_message_test.cc
-./nexora tidy --preset clang-glibc-asan-ubsan -j 2 \
-  tests/unit/http/headers_message_test.cc
+# 检查指定文件的格式并执行静态分析
+./do format --check include/nexora/http/headers.hpp tests/unit/http/headers_message_test.cc
+./do tidy --preset clang-glibc-asan-ubsan -j 2 tests/unit/http/headers_message_test.cc
 ```
 
-`CMakePresets.json` 提供 `clang-glibc`、`gcc-glibc`、`clang-musl`、`gcc-musl`
-的 `release`、`debug`、`asan-ubsan` 配置预设。
+`CMakePresets.json` 为 `clang-glibc`、`gcc-glibc`、`clang-musl` 和
+`gcc-musl` 提供 Release、Debug 与 ASan/UBSan 预设。
+
+日常 CI 在 `clang-glibc-debug` 运行核心测试，并用 `gcc-musl-debug` 做编译检查。
+仅改文档或 CLI 的拉取请求分别运行对应检查。每周定时任务或手动启用 `full_suite`
+时，执行完整矩阵和静态分析。
 
 ## 配置、生命周期与协议契约
 

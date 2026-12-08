@@ -1,11 +1,15 @@
 """Rich text events and one machine-readable JSON result per invocation."""
 
 import json
+import os
 import shlex
+import subprocess
+import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from enum import Enum
+from typing import NamedTuple
 
-from invoke import Context
 from rich.console import Console
 from rich.table import Table
 
@@ -19,6 +23,21 @@ class CommandFailure(RuntimeError):
     def __init__(self, command, code):
         super().__init__(f"Command failed ({code}): {shlex.join(map(str, command))}")
         self.code = code
+
+
+class _CommandResult(NamedTuple):
+    exited: int
+    stdout: str
+    stderr: str
+
+
+def _forward(stream, terminal):
+    lines = []
+    for line in stream:
+        terminal.write(line)
+        terminal.flush()
+        lines.append(line)
+    return "".join(lines)
 
 
 class Output:
@@ -46,20 +65,32 @@ class Output:
             self.console.print(table)
 
     def run_command(self, command, *, cwd=None, env=None):
-        from .config import PROJECT_ROOT
+        from .utils import PROJECT_ROOT
 
         command = list(map(str, command))
         self.info(shlex.join(command))
-        context = Context()
-        with context.cd(str(cwd or PROJECT_ROOT)):
-            result = context.run(
-                shlex.join(command),
-                warn=True,
-                hide=self.fmt == OutputFormat.json,
-                env=env or {},
-                in_stream=False,
-                pty=False,
-            )
+        with subprocess.Popen(
+            command,
+            cwd=str(cwd or PROJECT_ROOT),
+            env={**os.environ, **(env or {})},
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            errors="replace",
+        ) as process:
+            if self.fmt == OutputFormat.json:
+                stdout, stderr = process.communicate()
+            else:
+                with ThreadPoolExecutor(max_workers=2) as executor:
+                    stdout_reader = executor.submit(
+                        _forward, process.stdout, sys.stdout
+                    )
+                    stderr_reader = executor.submit(
+                        _forward, process.stderr, sys.stderr
+                    )
+                    stdout, stderr = stdout_reader.result(), stderr_reader.result()
+            result = _CommandResult(process.wait(), stdout, stderr)
         self.emit(
             "command",
             shlex.join(command),

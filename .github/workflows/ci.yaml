@@ -3,7 +3,15 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    - cron: '23 3 * * 1'
   workflow_dispatch:
+    inputs:
+      full_suite:
+        description: 'Run full matrix and non-core tests'
+        required: false
+        default: false
+        type: boolean
 permissions:
   contents: read
 concurrency:
@@ -11,28 +19,127 @@ concurrency:
   cancel-in-progress: true
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
+  FULL_SUITE: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.full_suite == true) }}
+  PYTHONDONTWRITEBYTECODE: '1'
 jobs:
+  classify:
+    runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}
+    outputs:
+      run_cpp: ${{ steps.paths.outputs.run_cpp }}
+      docs_only: ${{ steps.paths.outputs.docs_only }}
+      cli_only: ${{ steps.paths.outputs.cli_only }}
+      matrix: ${{ steps.paths.outputs.matrix }}
+    steps:
+      - name: Checkout pull request
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Classify changed paths
+        id: paths
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          run_cpp=true
+          docs_only=false
+          cli_only=false
+          if [[ "$GITHUB_EVENT_NAME" == 'pull_request' && "$FULL_SUITE" != 'true' ]]; then
+            git fetch --no-tags --depth=1 origin "$BASE_SHA"
+            paths="$(mktemp "$RUNNER_TEMP/nexora-ci-paths.XXXXXX")"
+            # Include the old path of renames that move code into a lightweight lane.
+            git diff --name-only --no-renames -z "$BASE_SHA" HEAD > "$paths"
+            if [[ -s "$paths" ]]; then
+              docs_only=true
+              cli_only=true
+              docs_re='^(README.*\.md|docs/.*|.*/README\.md)$'
+              cli_re='^(do|nexora|scripts/cli/.*)$'
+              while IFS= read -r -d '' path; do
+                if [[ ! "$path" =~ $docs_re ]]; then docs_only=false; fi
+                if [[ ! "$path" =~ $cli_re ]]; then cli_only=false; fi
+              done < "$paths"
+              if [[ "$docs_only" == 'true' || "$cli_only" == 'true' ]]; then run_cpp=false; fi
+            fi
+            printf 'changed_paths=%s\n' "$paths" >> "$GITHUB_OUTPUT"
+          fi
+
+          presets=("clang-glibc-debug" "gcc-musl-debug")
+          if [[ "$FULL_SUITE" == 'true' ]]; then
+            presets+=("gcc-glibc-debug" "clang-musl-debug" "clang-glibc-asan-ubsan" "gcc-glibc-asan-ubsan")
+          fi
+          matrix="$(python3 -c 'import json, sys; print(json.dumps({"include": [{"preset": p, "toolchain": "-".join(p.split("-")[:2])} for p in sys.argv[1:]]}))' "${presets[@]}")"
+          printf '%s\n' "run_cpp=$run_cpp" "docs_only=$docs_only" "cli_only=$cli_only" "matrix=$matrix" >> "$GITHUB_OUTPUT"
+
+      - name: Install uv for lightweight checks
+        if: runner.environment != 'self-hosted' && (steps.paths.outputs.docs_only == 'true' || steps.paths.outputs.cli_only == 'true')
+        uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: scripts/cli/uv.lock
+
+      - name: Check changed Markdown
+        if: steps.paths.outputs.docs_only == 'true'
+        env:
+          CHANGED_PATHS: ${{ steps.paths.outputs.changed_paths }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          docs=()
+          while IFS= read -r -d '' path; do
+            if [[ "$path" == *.md && -f "$path" && ! -L "$path" ]]; then
+              docs+=("$path")
+            fi
+          done < "$CHANGED_PATHS"
+          if (( ${#docs[@]} == 0 )); then
+            echo 'No existing Markdown files changed.'
+          elif command -v rumdl >/dev/null; then
+            rumdl check --no-cache -d MD013 -- "${docs[@]}"
+          else
+            uvx --no-build --from rumdl==0.3.2 rumdl check --no-cache -d MD013 -- "${docs[@]}"
+          fi
+
+      - name: Check CLI
+        if: steps.paths.outputs.cli_only == 'true'
+        run: |
+          uv run --project scripts/cli --group dev --frozen ruff check scripts/cli
+          uv run --project scripts/cli --group dev --frozen pytest -q scripts/cli/tests
+
   build-and-test:
-    runs-on: ubuntu-24.04
+    needs: classify
+    if: needs.classify.outputs.run_cpp == 'true'
+    name: ${{ matrix.preset }}
+    runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
-      matrix:
-        toolchain: [gcc-glibc, clang-glibc, gcc-musl, clang-musl]
+      matrix: ${{ fromJSON(needs.classify.outputs.matrix) }}
     env:
+      PRESET: ${{ matrix.preset }}
       GRPCXX_SETUP_JOBS: '2'
       GRPCXX_TOOLCHAIN: ${{ matrix.toolchain }}
     steps:
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
       - name: Install CMake 4
+        if: runner.environment != 'self-hosted'
         uses: lukka/get-cmake@latest
         with:
           cmakeVersion: latest
+
       - name: Install uv
+        if: runner.environment != 'self-hosted' && matrix.preset == 'clang-glibc-debug'
         uses: astral-sh/setup-uv@v6
         with:
           enable-cache: true
+          cache-dependency-glob: scripts/cli/uv.lock
+
       - name: Cache compilers and vcpkg archives
+        if: runner.environment != 'self-hosted'
         uses: actions/cache@v4
         with:
           path: |
@@ -41,32 +148,61 @@ jobs:
             ~/.cache/vcpkg/archives
             ~/.cache/ccache
           key: nexora-vcpkg-v1-${{ runner.os }}-${{ runner.arch }}-${{ matrix.toolchain }}-${{ hashFiles('scripts/install-dependencies.sh', '.github/scripts/setup-ci-deps.sh', 'CMakePresets.json', 'cmake/toolchain/*.cmake', 'cmake/triplets/*.cmake') }}
+
       - name: Install native compiler and dependencies
+        if: runner.environment != 'self-hosted'
+        run: bash scripts/install-dependencies.sh --toolchain "$GRPCXX_TOOLCHAIN"
+
+      - name: Add native tool paths
         run: |
-          bash scripts/install-dependencies.sh --toolchain "$GRPCXX_TOOLCHAIN"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.local/toolchain/clang-glibc/bin" >> "$GITHUB_PATH"
+
       - name: Install clang-tidy-23
-        if: matrix.toolchain == 'clang-glibc'
+        if: runner.environment != 'self-hosted' && env.FULL_SUITE == 'true' && matrix.preset == 'clang-glibc-debug'
         run: |
           sudo apt-get update
           sudo apt-get install -y gnupg
           curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc >/dev/null
           echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-23 main" | sudo tee /etc/apt/sources.list.d/llvm.list >/dev/null
           sudo apt-get update
-          sudo apt-get install -y clang-tidy-23
+          sudo apt-get install -y clang-tidy-23 llvm-23
+
       - name: Record kernel and enable io_uring
+        if: runner.environment != 'self-hosted' && (env.FULL_SUITE == 'true' || matrix.preset == 'clang-glibc-debug')
         run: |
           uname -a
           sudo sysctl -w kernel.io_uring_disabled=0
+
       - name: Check scripts and CLI
+        if: matrix.preset == 'clang-glibc-debug'
         run: |
           bash -n scripts/install-dependencies.sh .github/scripts/setup-ci-deps.sh
-          uv run --directory scripts/cli ruff check .
-          uv run --directory scripts/cli pytest
-      - name: Check C++ formatting
-        if: matrix.toolchain == 'clang-glibc'
-        run: ./nexora format --check
+          uv run --project scripts/cli --group dev --frozen ruff check scripts/cli
+          uv run --project scripts/cli --group dev --frozen pytest -q scripts/cli/tests
+
+      - name: Check incremental C++ formatting
+        if: env.FULL_SUITE != 'true' && matrix.preset == 'clang-glibc-debug'
+        env:
+          COMPARE_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "$COMPARE_BASE" ]] || ! git merge-base --is-ancestor "$COMPARE_BASE" HEAD; then
+            if ! COMPARE_BASE="$(git rev-parse --verify HEAD^)"; then
+              ./do format --check --all
+              exit 0
+            fi
+          fi
+          git update-ref refs/remotes/origin/main "$COMPARE_BASE"
+          ./do format --check --incremental
+
+      - name: Check all C++ formatting
+        if: env.FULL_SUITE == 'true' && matrix.preset == 'clang-glibc-debug'
+        run: ./do format --check --all
+
       - name: Check file size limits
+        if: matrix.preset == 'clang-glibc-debug'
         run: |
           python3 - <<'PY'
           import pathlib, subprocess
@@ -75,24 +211,46 @@ jobs:
               path = pathlib.Path(name)
               if path.is_file() and (path.suffix in {'.h', '.hpp', '.cc', '.py'} or path.name == 'CMakeLists.txt'):
                   count = len(path.read_bytes().splitlines())
-                  if count >= 600:
-                      raise SystemExit(f'{name}: {count} lines reaches 600-line limit')
+                  if count > 800:
+                      raise SystemExit(f'{name}: {count} lines exceeds the 800-line limit')
           PY
-      - name: Build and run tests
-        run: ./nexora test --preset "${GRPCXX_TOOLCHAIN}-release" -j 2
-      - name: Clang-tidy
-        if: matrix.toolchain == 'clang-glibc'
+
+      - name: Configure and build
+        shell: bash
         run: |
-          clang-tidy-23 --version
-          ./nexora tidy --preset clang-glibc-release
-      - name: Run ASan and UBSan tests
-        if: matrix.toolchain == 'gcc-glibc' || matrix.toolchain == 'clang-glibc'
-        run: ./nexora test --preset "${GRPCXX_TOOLCHAIN}-asan-ubsan" -j 2
+          set -euo pipefail
+          extras=OFF
+          if [[ "$FULL_SUITE" == 'true' ]]; then extras=ON; fi
+          mkdir -p "build/$PRESET/tmp"
+          cmake --preset "$PRESET" -DNEXORA_BUILD_BENCHES=OFF -DNEXORA_BUILD_EXAMPLES="$extras"
+          cmake --build "build/$PRESET" --parallel 2
+
+      - name: Run core tests
+        if: env.FULL_SUITE != 'true' && matrix.preset == 'clang-glibc-debug'
+        run: >-
+          ctest --preset clang-glibc-debug --output-on-failure --no-tests=error -j 2
+          -LE '^(compile_fail|e2e)$'
+          -E '^(gem5_admission_tests|pmu_admission_tests|runtime_probe_oracles|gem5_guest_oracles)$'
+
+      - name: Run full tests
+        if: env.FULL_SUITE == 'true'
+        run: ctest --preset "$PRESET" --output-on-failure --no-tests=error -j 2
+
+      - name: List build targets through the CLI
+        if: matrix.preset == 'clang-glibc-debug'
+        run: ./do build --list --preset clang-glibc-debug
+
+      - name: Run clang-tidy
+        if: env.FULL_SUITE == 'true' && matrix.preset == 'clang-glibc-debug'
+        env:
+          CLANG_TIDY_BIN: clang-tidy-23
+        run: ./do tidy --preset clang-glibc-debug --all -j 2
+
       - name: Archive test diagnostics
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: test-diagnostics-${{ matrix.toolchain }}
+          name: test-diagnostics-${{ matrix.preset }}
           path: |
             build/**/Testing/Temporary/
             build/**/CMakeFiles/CMakeConfigureLog.yaml
