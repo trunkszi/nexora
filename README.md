@@ -22,17 +22,14 @@ library for HTTP/1.1, HTTP/2, TLS 1.3, WebSocket, and byte transports.
 - Linux x86-64
 - C++26 compiler with P2996 reflection support (Clang or GCC)
 - CMake 4.0+, Ninja, and AWS-LC
+- uv for the `./do` command line
 - Dependencies are resolved via vcpkg manifest mode and caller-configured
   `VCPKG_OVERLAY_PORTS`.
 
 ### Configure and Targeted Build
 
 ```sh
-cmake --preset clang-glibc-release
-cmake --build build/clang-glibc-release \
-  --target nexora_smoke_test --parallel 2
-ctest --test-dir build/clang-glibc-release \
-  -R '^nexora_smoke_test$' --output-on-failure --no-tests=error
+./do test -t nexora_smoke_test --preset clang-glibc-debug -j 2
 ```
 
 ### Minimal `HttpClient` Example
@@ -138,45 +135,36 @@ COLD PATH / CONTROL PLANE
 
 ## Development & Targeted Verification
 
-Use targeted builds and anchored CTest filters for both single-target
-iteration and affected-subset verification:
+Use `./do` with named targets for local builds and tests. Pass a preset to select
+the toolchain and build mode.
 
 ```sh
-# Configure ASan + UBSan preset
-cmake --preset clang-glibc-asan-ubsan
+# Run one unit test
+./do test -t bytes_headers_tests --preset clang-glibc-asan-ubsan -j 2
 
-# Single-target: build and run one unit test target
-cmake --build build/clang-glibc-asan-ubsan \
-  --target bytes_headers_tests --parallel 2
-ctest --test-dir build/clang-glibc-asan-ubsan \
-  -R '^bytes_headers_tests$' --output-on-failure --no-tests=error
+# Run an affected subset and a compile-fail contract
+./do test -t bytes_headers_tests -t nexora_uri_test -t http_client_test \
+  --preset clang-glibc-asan-ubsan -j 2
+./do test -t nexora_invalid_header_name_compile_fail \
+  --preset clang-glibc-asan-ubsan -j 2
 
-# Affected-subset: build and run related targets and compile-fail checks
-cmake --build build/clang-glibc-asan-ubsan \
-  --target bytes_headers_tests nexora_uri_test http_client_test --parallel 2
-ctest --test-dir build/clang-glibc-asan-ubsan \
-  -R '^(bytes_headers_tests|nexora_uri_test|http_client_test)$' \
-  --output-on-failure --no-tests=error -j 2
-ctest --test-dir build/clang-glibc-asan-ubsan \
-  -R '^nexora_invalid_header_name_compile_fail$' \
-  --output-on-failure --no-tests=error
-
-# Build and run a self-contained loopback example
-cmake --build build/clang-glibc-asan-ubsan \
-  --target unified_gateway_server --parallel 2
-ctest --test-dir build/clang-glibc-asan-ubsan \
+# Build and run the loopback example
+./do build -t unified_gateway_server --preset clang-glibc-asan-ubsan -j 2
+ctest --preset clang-glibc-asan-ubsan \
   -R '^unified_gateway_server_loopback$' --output-on-failure --no-tests=error
 
-# Targeted formatting and static analysis on modified files
-clang-format --dry-run --Werror \
-  include/nexora/http/headers.hpp tests/unit/http/headers_message_test.cc
-./nexora tidy --preset clang-glibc-asan-ubsan -j 2 \
-  tests/unit/http/headers_message_test.cc
+# Check formatting and run static analysis on selected files
+./do format --check include/nexora/http/headers.hpp tests/unit/http/headers_message_test.cc
+./do tidy --preset clang-glibc-asan-ubsan -j 2 tests/unit/http/headers_message_test.cc
 ```
 
-Available configure presets in `CMakePresets.json` cover `clang-glibc`,
-`gcc-glibc`, `clang-musl`, and `gcc-musl` in `release`, `debug`, and
-`asan-ubsan` variants.
+`CMakePresets.json` provides Release, Debug, and ASan/UBSan presets for
+`clang-glibc`, `gcc-glibc`, `clang-musl`, and `gcc-musl`.
+
+Routine CI runs core tests on `clang-glibc-debug` and compiles
+`gcc-musl-debug`. Documentation-only and CLI-only pull requests run their
+respective checks. The weekly run or a manual run with `full_suite` enabled
+runs the complete matrix and static analysis.
 
 ## Configuration, Lifecycle & Protocol Contracts
 

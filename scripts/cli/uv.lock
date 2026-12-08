@@ -211,7 +211,7 @@ wheels = [
 ]
 
 [[package]]
-name = "nexora-cli"
+name = "do-cli"
 version = "0.1.0"
 source = { virtual = "." }
 dependencies = [

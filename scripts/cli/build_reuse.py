@@ -30,7 +30,15 @@ def duplicate_compilations(database: Path) -> list[str]:
                     output = arguments[index]
                 index += 1
                 continue
-            if argument in ("-I", "-isystem", "-iquote", "-idirafter", "-include", "-imacros", "--sysroot"):
+            if argument in (
+                "-I",
+                "-isystem",
+                "-iquote",
+                "-idirafter",
+                "-include",
+                "-imacros",
+                "--sysroot",
+            ):
                 inputs.extend((argument, absolute(arguments[index])))
                 index += 1
             elif argument.startswith("-I"):
@@ -49,8 +57,8 @@ def duplicate_compilations(database: Path) -> list[str]:
 def verify_build_reuse(build_dir: Path) -> None:
     """Audit once per generated database/checker revision, keeping no-ops cheap."""
     database = build_dir / "compile_commands.json"
-    if not database.exists():
-        return
+    if not database.is_file():
+        raise ValueError(f"Missing compilation database: {database}")
     signature = []
     for path in (database, Path(__file__)):
         stat = path.stat()

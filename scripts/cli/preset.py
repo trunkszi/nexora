@@ -1,124 +1,204 @@
-"""Resolve supported toolchains against the actual configure presets."""
+"""Resolve CLI modes against the repository's CMake configure presets."""
 
 import json
 import os
 import re
 from pathlib import Path
+from typing import Annotated
 
-from .config import COMPILER_ALIASES, PROJECT_ROOT
-from .toolchains import COMPILERS, get_toolchain_root
+import typer
+
+from .engine_contract import load_repo_spec
+from .toolchains import COMPILERS, TOOLCHAINS, get_toolchain_root
+from .utils import PROJECT_ROOT
+
+COMPILER_ALIASES = {
+    "clang": "clang-glibc",
+    "gcc": "gcc-glibc",
+    "musl-clang": "clang-musl",
+    "musl-gcc": "gcc-musl",
+    **{name: name for name in TOOLCHAINS},
+}
+_PRESET = Annotated[str | None, typer.Option("--preset")]
+_COMPILER = Annotated[str | None, typer.Option("-c", "--compiler")]
+_DEBUG = Annotated[bool, typer.Option("-d", "--debug")]
+_DEV = Annotated[bool, typer.Option("--dev")]
+_SANITIZER = Annotated[str, typer.Option("-s", "--sanitizer")]
+_RELWITHDEBINFO = Annotated[bool, typer.Option("--relwithdebinfo")]
+_FULL = Annotated[bool, typer.Option("--full")]
+_DPDK = Annotated[bool, typer.Option("--dpdk")]
 
 
-def _strip_json_comments(text: str) -> str:
-    pattern = r'("(?:[^"\\]|\\.)*")|//[^\n]*|/\*[\s\S]*?\*/'
-    return re.sub(pattern, lambda m: m.group(1) if m.group(1) is not None else " ", text)
+def _load_presets():
+    entries = {}
+    visited = set()
+
+    def read(path, ancestors):
+        path = path.resolve()
+        if path in ancestors:
+            raise ValueError(f"Cyclic preset include: {path}")
+        if path in visited:
+            return
+        text = path.read_text()
+        comments = r'("(?:[^"\\]|\\.)*")|//[^\n]*|/\*[\s\S]*?\*/'
+        data = json.loads(re.sub(comments, lambda m: m[1] or " ", text))
+        for included in data.get("include", ()):
+            read(path.parent / included, ancestors | {path})
+        for entry in data.get("configurePresets", ()):
+            if entry["name"] in entries:
+                raise ValueError(f"Duplicate configure preset: {entry['name']}")
+            entries[entry["name"]] = entry
+        visited.add(path)
+
+    read(PROJECT_ROOT / "CMakePresets.json", set())
+    return entries
 
 
-def _load_presets_data() -> dict:
-    return json.loads(_strip_json_comments((PROJECT_ROOT / "CMakePresets.json").read_text()))
+def load_available_presets():
+    return {
+        name
+        for name, entry in _load_presets().items()
+        if not entry.get("hidden", False)
+    }
 
 
-def load_available_presets() -> set[str]:
-    return {p["name"] for p in _load_presets_data()["configurePresets"] if not p.get("hidden", False)}
+def _expand(value):
+    if not isinstance(value, str):
+        return value
+    value = value.replace("${sourceDir}", str(PROJECT_ROOT))
+    return re.sub(r"\$p?env\{([^}]+)\}", lambda m: os.environ.get(m[1], ""), value)
 
 
-def get_preset_cache_variable(name: str, key: str):
-    presets = {p["name"]: p for p in _load_presets_data()["configurePresets"]}
+def get_preset_cache_variable(name, key):
+    entries = _load_presets()
 
-    def walk(current, seen):
-        if current in seen:
-            raise ValueError("Cyclic preset inheritance")
-        p = presets[current]
-        if key in p.get("cacheVariables", {}):
-            v = p["cacheVariables"][key]
-            return v.get("value") if isinstance(v, dict) else v
-        parents = p.get("inherits", [])
+    def visit(current, ancestors):
+        if current in ancestors:
+            raise ValueError(f"Cyclic preset inheritance: {current}")
+        if current not in entries:
+            raise ValueError(f"Unknown configure preset: {current}")
+        entry = entries[current]
+        variables = entry.get("cacheVariables", {})
+        if key in variables:
+            v = variables[key]
+            return True, v.get("value") if isinstance(v, dict) else v
+        parents = entry.get("inherits", [])
         for parent in [parents] if isinstance(parents, str) else parents:
-            value = walk(parent, seen | {current})
-            if value is not None:
-                return value
-        return None
+            found, value = visit(parent, ancestors | {current})
+            if found:
+                return True, value
+        return False, None
 
-    value = _expand_preset_value(walk(name, set()))
-    return value.replace("${sourceDir}", str(PROJECT_ROOT)) if isinstance(value, str) else value
+    return _expand(visit(name, set())[1])
 
 
-def resolve_preset(debug=False, dev=False, compiler="clang", sanitizer="asan-ubsan", *, preset=None) -> str:
-    if debug and dev:
-        raise ValueError("--debug and --dev are mutually exclusive")
-    if compiler not in COMPILER_ALIASES:
-        raise ValueError(f"Unknown compiler {compiler!r}; choose from {', '.join(COMPILER_ALIASES)}")
-    if preset is None:
-        toolchain = COMPILER_ALIASES[compiler]
-        if sanitizer != "asan-ubsan":
-            raise ValueError("Only asan-ubsan is supported by the nexora presets")
-        preset = f"{toolchain}-{'asan-ubsan' if dev else 'debug' if debug else 'release'}"
+def get_preset_toolchain_name(name, spec=None):
+    if spec is not None and spec.toolchain_cache_var:
+        configured = get_preset_cache_variable(name, spec.toolchain_cache_var)
+        if configured in TOOLCHAINS:
+            return configured
+    chainload = get_preset_cache_variable(name, "VCPKG_CHAINLOAD_TOOLCHAIN_FILE")
+    if chainload and Path(chainload).stem in TOOLCHAINS:
+        return Path(chainload).stem
+    for toolchain in TOOLCHAINS:
+        if name == toolchain or name.startswith(toolchain + "-"):
+            return toolchain
+    raise ValueError(f"Cannot infer a toolchain for preset {name!r}")
+
+
+def get_expected_cxx_compiler(name, spec=None):
+    if compiler := get_preset_cache_variable(name, "CMAKE_CXX_COMPILER"):
+        return str(compiler)
+    toolchain = get_preset_toolchain_name(name, spec)
+    wrapper = PROJECT_ROOT / "cmake" / "toolchain" / "wrappers" / f"{toolchain}-cxx"
+    if wrapper.is_file() and os.access(wrapper, os.X_OK):
+        return str(wrapper)
+    overrides = (
+        spec.tool_env_overrides.get("toolchain_root", ()) if spec is not None else ()
+    )
+    return str(get_toolchain_root(overrides) / toolchain / COMPILERS[toolchain])
+
+
+def resolve_preset(
+    debug=False,
+    dev=False,
+    relwithdebinfo=False,
+    full=False,
+    dpdk=False,
+    compiler="clang",
+    sanitizer="asan-ubsan",
+    *,
+    preset=None,
+    spec=None,
+) -> str:
+    spec = spec if spec is not None else load_repo_spec()
+    if preset is not None and (
+        any((debug, dev, relwithdebinfo, full, dpdk)) or sanitizer != "asan-ubsan"
+    ):
+        raise ValueError(
+            "--preset cannot be combined with build mode or sanitizer options"
+        )
     available = load_available_presets()
+    if preset is None:
+        dev = dev or sanitizer != "asan-ubsan"
+        if sum((debug, dev, relwithdebinfo)) > 1 or (full and dpdk):
+            raise ValueError("Choose one build mode and at most one extension")
+        if compiler not in COMPILER_ALIASES:
+            raise ValueError(
+                f"Unknown compiler {compiler!r}; choose from {', '.join(COMPILER_ALIASES)}"
+            )
+        toolchain = COMPILER_ALIASES[compiler]
+        if toolchain.endswith("-musl") and not spec.supports_static_musl:
+            raise ValueError("Static musl presets are not supported")
+        if dev and sanitizer not in spec.supported_sanitizers:
+            raise ValueError(
+                f"Unsupported sanitizer {sanitizer!r}; choose from {', '.join(spec.supported_sanitizers)}"
+            )
+        if relwithdebinfo and not spec.supports_relwithdebinfo:
+            raise ValueError("RelWithDebInfo presets are not supported")
+        if full and not spec.supports_full_mode:
+            raise ValueError("Full presets are not supported")
+        if dpdk and not spec.supports_dpdk_mode:
+            raise ValueError("DPDK presets are not supported")
+        mode = (
+            sanitizer
+            if dev
+            else "debug"
+            if debug
+            else "relwithdebinfo"
+            if relwithdebinfo
+            else "release"
+        )
+        extension = "-full" if full else "-dpdk" if dpdk else ""
+        preset = f"{toolchain}{extension}"
+        if not (dpdk and dev and sanitizer == "asan-ubsan"):
+            preset += f"-{mode}"
     if preset not in available:
-        raise ValueError(f"Unknown preset {preset!r}; available: {', '.join(sorted(available))}")
+        raise ValueError(
+            f"Unknown preset {preset!r}; available: {', '.join(sorted(available))}"
+        )
     return preset
 
 
-def _expand_preset_value(value):
-    """Expand preset env macros. The CLI forwards the compiler as a literal -D."""
-    if not isinstance(value, str):
-        return value
-    home = os.environ.get("HOME") or str(Path.home())
-    return value.replace("$penv{HOME}", home).replace("$env{HOME}", home)
-
-
-def rewrite_compiler_path(value: str) -> str:
-    """Point a default SDK compiler at toolchains.toolchain_root().
-
-    Only paths under ~/.local/toolchain are rewritten. An explicit compiler
-    outside that directory stays as written.
-    """
-    expanded = _expand_preset_value(value)
-    if not isinstance(expanded, str):
-        return expanded
-    path = Path(expanded)
-    sdk_name = next((part for part in path.parts if part in COMPILERS), None)
-    default_root = Path.home() / ".local" / "toolchain"
-    if sdk_name is None or not path.is_relative_to(default_root):
-        return expanded
-    return str(get_toolchain_root() / sdk_name / "bin" / path.name)
-
-
-def get_preset_compiler(name: str):
-    compiler = get_preset_cache_variable(name, "CMAKE_CXX_COMPILER")
-    if compiler:
-        return rewrite_compiler_path(str(compiler).replace("${sourceDir}", str(PROJECT_ROOT)))
-    toolchain_name = get_preset_cache_variable(name, "NEXORA_TOOLCHAIN_NAME")
-    if toolchain_name in COMPILERS:
-        return str(get_toolchain_root() / toolchain_name / COMPILERS[toolchain_name])
-    presets = {p["name"]: p for p in _load_presets_data()["configurePresets"]}
-
-    def toolchain(current, seen):
-        if current in seen:
-            raise ValueError("Cyclic preset inheritance")
-        entry = presets[current]
-        if entry.get("toolchainFile"):
-            return entry["toolchainFile"]
-        parents = entry.get("inherits", [])
-        for parent in [parents] if isinstance(parents, str) else parents:
-            found = toolchain(parent, seen | {current})
-            if found:
-                return found
-        return None
-
-    filename = (
-        get_preset_cache_variable(name, "VCPKG_CHAINLOAD_TOOLCHAIN_FILE")
-        or toolchain(name, set())
-        or get_preset_cache_variable(name, "CMAKE_TOOLCHAIN_FILE")
-    )
-    if not filename:
-        return None
-    path = Path(str(filename).replace("${sourceDir}", str(PROJECT_ROOT)))
-    if not path.is_absolute():
-        path = PROJECT_ROOT / path
-    match = re.search(r'(?m)^\s*set\(\s*CMAKE_CXX_COMPILER\s+(?:"([^"\n]+)"|([^\s)]+))', path.read_text())
-    if not match:
-        return None
-    return rewrite_compiler_path(
-        (match.group(1) or match.group(2)).replace("${CMAKE_CURRENT_LIST_DIR}", str(path.parent))
+def _resolve_mode(
+    spec,
+    compiler,
+    preset,
+    debug,
+    dev,
+    sanitizer,
+    relwithdebinfo=False,
+    full=False,
+    dpdk=False,
+):
+    return resolve_preset(
+        debug,
+        dev,
+        relwithdebinfo,
+        full,
+        dpdk,
+        compiler or spec.default_compiler,
+        sanitizer,
+        preset=preset,
+        spec=spec,
     )

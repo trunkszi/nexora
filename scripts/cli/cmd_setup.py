@@ -1,46 +1,30 @@
-"""Check the four local compiler SDKs and required build/LLVM tools."""
-
-import shutil
+"""Validate or prepare the selected compiler SDK."""
 
 import typer
 
-from .config import COMPILER_ALIASES, PROJECT_ROOT
-from .toolchains import COMPILERS, check_toolchain
-from .utils import find_clang_tool
+from .engine_contract import load_repo_spec
+from .preset import _COMPILER, COMPILER_ALIASES
+from .toolchains import (
+    check_toolchain,
+    get_toolchain_root,
+    prepare_toolchains,
+)
 
 
 def setup_cmd(
     ctx: typer.Context,
-    compiler: str | None = typer.Option(
-        None,
-        "-c",
-        "--compiler",
-        help="Compiler toolchain (clang, gcc, musl-clang, musl-gcc, clang-glibc, gcc-glibc, clang-musl, gcc-musl)",
-    ),
+    compiler: _COMPILER = None,
+    ensure: bool = typer.Option(False, "--ensure"),
 ):
-    """Validate C++26 reflection and installed tools; no downloads or system changes."""
-    if compiler is not None and compiler not in COMPILER_ALIASES:
-        raise ValueError(f"Unknown compiler: {compiler}")
-    directory = PROJECT_ROOT / "build" / "setup"
-    directory.mkdir(parents=True, exist_ok=True)
-    for tool in ["cmake", "ninja"]:
-        if not shutil.which(tool):
-            raise ValueError(f"Required build tool is unavailable: {tool}")
-    for name in [COMPILER_ALIASES[compiler]] if compiler else COMPILERS:
-        check_toolchain(name, ctx.obj, directory)
-    for name in [
-        "llvm-objdump",
-        "llvm-mca",
-        "llvm-readobj",
-        "llvm-nm",
-        "llvm-size",
-        "llvm-profdata",
-        "llvm-cov",
-    ]:
-        tool = find_clang_tool(name)
-        if not tool:
-            raise ValueError(f"Required LLVM tool is unavailable: {name}")
-        ctx.obj.run_command([tool, "--version"])
-    if not find_clang_tool("clang-tidy"):
-        ctx.obj.warning("clang-tidy is not installed; the tidy command requires it")
-    ctx.obj.info("Local toolchain checks passed")
+    """Check the selected compiler and optionally fetch a verified SDK."""
+    spec = load_repo_spec()
+    choice = compiler or spec.default_compiler
+    if choice not in COMPILER_ALIASES:
+        raise ValueError(f"Unknown compiler {choice!r}")
+    name = COMPILER_ALIASES[choice]
+    root = get_toolchain_root(spec.tool_env_overrides.get("toolchain_root", ()))
+    if ensure:
+        root = prepare_toolchains(name, root=root).root
+    else:
+        check_toolchain(name, root)
+    ctx.obj.info(f"Validated {name}", toolchain_root=str(root))
