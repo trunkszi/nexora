@@ -68,7 +68,7 @@ def test_vcpkg_manifest_wiring(compiler, abi):
         get_preset_cache_variable(preset, "VCPKG_HOST_TRIPLET") == "x64-linux-gcc-glibc"
     )
     assert get_preset_cache_variable(preset, "VCPKG_OVERLAY_PORTS") == str(
-        home / ".local/vcpkg"
+        home / ".local/trunkszi-vcpkg"
     )
     assert get_preset_cache_variable(preset, "VCPKG_CHAINLOAD_TOOLCHAIN_FILE").endswith(
         f"cmake/toolchain/{toolchain}.cmake"
