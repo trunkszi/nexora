@@ -21,6 +21,7 @@ env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
   FULL_SUITE: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.full_suite == true) }}
   PYTHONDONTWRITEBYTECODE: '1'
+  TRUNKSZI_VCPKG_OVERLAY_REF: "4d97d4fb9d7982095ede2aada30e591dbdb5c546"
 jobs:
   classify:
     runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}
@@ -147,11 +148,18 @@ jobs:
             ~/.local/toolchain/gcc-glibc
             ~/.cache/vcpkg/archives
             ~/.cache/ccache
-          key: nexora-vcpkg-v1-${{ runner.os }}-${{ runner.arch }}-${{ matrix.toolchain }}-${{ hashFiles('scripts/install-dependencies.sh', '.github/scripts/setup-ci-deps.sh', 'CMakePresets.json', 'cmake/toolchain/*.cmake', 'cmake/triplets/*.cmake') }}
+          key: nexora-vcpkg-v1-${{ runner.os }}-${{ runner.arch }}-${{ matrix.toolchain }}-${{ hashFiles('scripts/install-dependencies.sh', '.github/scripts/setup-ci-deps.sh', 'CMakePresets.json', 'cmake/toolchain/*.cmake', 'cmake/triplets/*.cmake', '.github/workflows/ci.yaml') }}
 
       - name: Install native compiler and dependencies
         if: runner.environment != 'self-hosted'
         run: bash scripts/install-dependencies.sh --toolchain "$GRPCXX_TOOLCHAIN"
+
+      - name: Resolve public overlay on self-hosted runners
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: |
+          source .github/scripts/setup-ci-deps.sh
+          export_overlay_ports
 
       - name: Add native tool paths
         run: |
@@ -222,7 +230,8 @@ jobs:
           extras=OFF
           if [[ "$FULL_SUITE" == 'true' ]]; then extras=ON; fi
           mkdir -p "build/$PRESET/tmp"
-          cmake --preset "$PRESET" -DNEXORA_BUILD_BENCHES=OFF -DNEXORA_BUILD_EXAMPLES="$extras"
+          cmake --preset "$PRESET" -DVCPKG_OVERLAY_PORTS="${VCPKG_OVERLAY_PORTS}" \
+            -DNEXORA_BUILD_BENCHES=OFF -DNEXORA_BUILD_EXAMPLES="$extras"
           cmake --build "build/$PRESET" --parallel 2
 
       - name: Run core tests

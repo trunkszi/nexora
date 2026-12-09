@@ -1,6 +1,7 @@
 cmake_minimum_required(VERSION 4.0)
 include(cmake/NexoraToolchain.cmake)
 nexora_ensure_toolchain()
+include(cmake/NexoraEnsureVcpkgOverlay.cmake)
 project(nexora VERSION 0.1.0 DESCRIPTION "C++26 Sans-IO protocols and Proactor transport" LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 26)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
