@@ -3,7 +3,7 @@ if(NOT CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR OR
   return()
 endif()
 
-set(_nexora_default_overlay "$ENV{HOME}/.local/trunkszi-vcpkg")
+set(_nexora_default_overlay "$ENV{HOME}/.local/trunkszi/vcpkg")
 if((NOT VCPKG_OVERLAY_PORTS OR VCPKG_OVERLAY_PORTS STREQUAL _nexora_default_overlay) AND
    NOT "$ENV{VCPKG_OVERLAY_PORTS}" STREQUAL "")
   set(VCPKG_OVERLAY_PORTS "$ENV{VCPKG_OVERLAY_PORTS}")
@@ -34,7 +34,7 @@ function(_nexora_clone_vcpkg_overlay destination)
 
   string(RANDOM LENGTH 16 ALPHABET 0123456789abcdef nonce)
   set(stage "${parent}/.trunkszi-vcpkg-${nonce}")
-  foreach(url IN ITEMS "https://github.com/trunkszi/vcpkg.git" "git@github.com:trunkszi/vcpkg.git")
+  foreach(url IN ITEMS "git@github.com:trunkszi/vcpkg.git" "https://github.com/trunkszi/vcpkg.git")
     execute_process(COMMAND "${CMAKE_COMMAND}" -E env GIT_TERMINAL_PROMPT=0
       git -c "core.sshCommand=ssh -o BatchMode=yes" clone -- "${url}" "${stage}"
       TIMEOUT 180 RESULT_VARIABLE clone_result OUTPUT_QUIET
