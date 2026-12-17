@@ -21,7 +21,7 @@ env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
   FULL_SUITE: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.full_suite == true) }}
   PYTHONDONTWRITEBYTECODE: '1'
-  TRUNKSZI_VCPKG_OVERLAY_REF: "4d97d4fb9d7982095ede2aada30e591dbdb5c546"
+  TRUNKSZI_VCPKG_OVERLAY_REF: "b8cfd4b96924dab2cfd8844246d87daa967da383"
 jobs:
   classify:
     runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}
@@ -152,10 +152,14 @@ jobs:
 
       - name: Install native compiler and dependencies
         if: runner.environment != 'self-hosted'
+        env:
+          VCPKG_DEPLOY_KEY: ${{ secrets.VCPKG_DEPLOY_KEY }}
         run: bash scripts/install-dependencies.sh --toolchain "$GRPCXX_TOOLCHAIN"
 
       - name: Resolve public overlay on self-hosted runners
         if: runner.environment == 'self-hosted'
+        env:
+          VCPKG_DEPLOY_KEY: ${{ secrets.VCPKG_DEPLOY_KEY }}
         shell: bash
         run: |
           source .github/scripts/setup-ci-deps.sh
