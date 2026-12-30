@@ -1,3 +1,4 @@
+#include <fcntl.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -253,6 +254,114 @@ void InvalidUpgradeLeavesNoSession() {
   const auto result = server.Feed(std::span(reinterpret_cast<const std::uint8_t*>(request.data()), request.size()));
   test::Check(!result && server.WebSocket() == nullptr);
 }
+
+struct OneShot {
+  std::optional<nexora::Responder> held;
+  std::uint16_t status{200};
+  nexora::Result<void> Call(nexora::RequestContext& ctx, nexora::Request, nexora::Responder r) noexcept {
+    if (ctx.target == "/held") {
+      held.emplace(std::move(r));
+      return {};
+    }
+    if (ctx.target == "/fail") return std::unexpected(nexora::Error::InvalidArgument());
+    auto resp = nexora::Response::WithStatus(status);
+    if (ctx.version != nexora::Version::kHttp2)
+      test::Check(resp.headers.Set("connection", ctx.target == "/stop" ? "close" : "keep-alive").has_value());
+    return r.Respond(std::move(resp));
+  }
+};
+void ResponseTrailersFollowFraming() {
+  struct Handler {
+    bool chunked;
+    std::uint16_t status;
+    nexora::Result<void> Call(nexora::RequestContext&, nexora::Request, nexora::Responder responder) noexcept {
+      auto response = nexora::Response::WithStatus(status);
+      if (status == 200) response.body = nexora::Bytes::CopyFromString("ok");
+      if (chunked) test::Check(response.headers.Set("transfer-encoding", "chunked").has_value());
+      test::Check(response.trailers.Add("x-end", "done").has_value());
+      return responder.Respond(std::move(response));
+    }
+  };
+  auto check = [](std::string_view request, Handler handler, std::string_view status, std::string_view body) {
+    nexora::HttpServer server(nexora::HttpService::Bind<&Handler::Call>(handler));
+    auto fed = server.Feed(std::span(reinterpret_cast<const std::uint8_t*>(request.data()), request.size()));
+    auto bytes = server.PendingOutput();
+    if (!fed || bytes.empty()) return false;
+    std::string_view wire(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    auto end = wire.find("\r\n\r\n");
+    return wire.starts_with(status) && end != wire.npos && !wire.substr(0, end).contains("x-end") &&
+           wire.substr(end + 4) == body;
+  };
+  constexpr std::string_view get = "GET / HTTP/1.1\r\nHost: x\r\n\r\n";
+  const bool fixed = check(get, {false, 200}, "HTTP/1.1 200 ", "ok");
+  const bool head = check("HEAD / HTTP/1.1\r\nHost: x\r\n\r\n", {true, 200}, "HTTP/1.1 200 ", "");
+  test::Check(head);
+  test::Check(fixed);
+  test::Check(check(get, {true, 200}, "HTTP/1.1 200 ", "2\r\nok\r\n0\r\nx-end: done\r\n\r\n"));
+  test::Check(check(get, {false, 204}, "HTTP/1.1 204 ", ""));
+  test::Check(check(get, {false, 304}, "HTTP/1.1 304 ", ""));
+}
+
+void ReplyLifetime() {
+  OneShot service;
+  auto handler = nexora::HttpService::Bind<&OneShot::Call>(service);
+  auto span = [](std::string_view wire) { return std::span(reinterpret_cast<const std::uint8_t*>(wire.data()), wire.size()); };
+  {
+    nexora::HttpServer server(handler);
+    test::Check(server.Feed(span("GET /stop HTTP/1.1\r\nHost: x\r\n\r\nGET /held HTTP/1.1\r\nHost: x\r\n\r\n")).has_value());
+    test::Check(service.held && service.held->IsClosed());
+    test::Check(server.ConsumeOutput(server.PendingOutput().size()).has_value() && server.PendingOutput().empty());
+  }
+  {
+    nexora::HttpServer server(handler);
+    test::Check(server.Feed(span("GET / HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")).has_value());
+    auto wire = server.PendingOutput();
+    test::Check(std::string_view(reinterpret_cast<const char*>(wire.data()), wire.size()).contains("connection: close"));
+  }
+  {
+    nexora::HttpServer server(handler);
+    auto pipe = nexora::MemoryPipe::CreatePair();
+    test::Check(pipe && pipe->client.WriteAll(span("GET /fail HTTP/1.1\r\nHost: x\r\n\r\n")));
+    test::Check(!server.ServeOnce(pipe->server));
+    std::array<std::uint8_t, 256> wire{};
+    auto n = pipe->client.ReadSome(wire);
+    test::Check(n && std::string_view(reinterpret_cast<const char*>(wire.data()), *n).starts_with("HTTP/1.1 500"));
+  }
+  constexpr std::array<std::pair<std::string_view, std::string_view>, 4> fields{
+      {{":method", "POST"}, {":scheme", "http"}, {":authority", "localhost"}, {":path", "/"}}};
+  for (auto status : {101, 103, 200}) {
+    service.status = static_cast<std::uint16_t>(status);
+    nexora::HttpServer server(handler, {.max_body_size = 1});
+    auto wire = ClientPrefaceAndSettings();
+    auto frame = BuildRawHeadersFrame(1, fields, status != 200);
+    wire.insert(wire.end(), frame.begin(), frame.end());
+    if (status == 200) {
+      std::array<std::uint8_t, 11> data{};
+      constexpr std::array<std::uint8_t, 2> body{1, 2};
+      test::Check(nexora::EncodeFrame(nexora::Http2FrameType::kData, 1, 1, body, data).has_value());
+      wire.insert(wire.end(), data.begin(), data.end());
+    }
+    test::Check(server.Feed(wire).has_value());
+    test::Check(OutputHasRstStream(server.PendingOutput(), 1,
+                                   status == 200 ? nexora::Http2ErrorCode::kCancel : nexora::Http2ErrorCode::kInternalError));
+  }
+  {
+    service.status = 103;
+    nexora::HttpServer server(handler);
+    test::Check(server.Feed(span("GET / HTTP/1.1\r\nHost: x\r\n\r\n")).has_value());
+    auto wire = server.PendingOutput();
+    test::Check(std::string_view(reinterpret_cast<const char*>(wire.data()), wire.size()).starts_with("HTTP/1.1 500"));
+  }
+  nexora::HttpServer tls;
+  tls.SetDefaultScheme(nexora::Scheme::kHttps);
+  test::Check(tls.SetNegotiatedAlpn(nexora::AlpnProtocol::kNone).has_value());
+  test::Check(!tls.Feed(ClientPrefaceAndSettings()));
+  auto listener = nexora::LoopbackListener::Bind();
+  test::Check(listener.has_value());
+  const int flags = ::fcntl(listener->RawFd(), F_GETFL);
+  test::Check(flags >= 0 && (flags & O_NONBLOCK) != 0);
+}
+
 void AlpnPolicy() {
   nexora::HttpServer disabled({}, nexora::ServerConfig{.allow_http2 = false});
   auto selected = disabled.SetNegotiatedAlpn(nexora::AlpnProtocol::kHttp2);
@@ -480,6 +589,8 @@ void TlsServerReportsHttpsScheme() {
 }  // namespace
 
 int main() {
+  ResponseTrailersFollowFraming();
+  ReplyLifetime();
   UnboundUpgradeReturnsNotFound();
   PreferredAlpnFollowsAllowHttp2();
   RstFailureDrainsServerConn();

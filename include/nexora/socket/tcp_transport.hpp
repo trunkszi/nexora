@@ -170,7 +170,7 @@ class TcpTransport {
                                                     std::uint32_t timeout_ms = 5000) noexcept {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
     const bool zero_timeout = (timeout_ms == 0);
-    auto resolved = resolver.ResolveEndpoints(host, port, cares::IpFamily::DualStack);
+    auto resolved = resolver.ResolveEndpoints(host, port, timeout_ms);
     if (!resolved) return std::unexpected(Error::DnsFailed(resolved.error().raw_code));
     if (resolved->empty()) return std::unexpected(Error::FromRuntime(RuntimeErrorCode::kDnsError));
     Error last_err = Error::FromRuntime(RuntimeErrorCode::kConnectionRefused);
@@ -387,6 +387,12 @@ class TlsTransport {
     return CompleteHandshake(detail::RemainingTimeoutMs(deadline, zero_timeout));
   }
 
+  std::unexpected<Error> FailTls(Error error, std::uint32_t timeout_ms) noexcept {
+    static_cast<void>(FlushPendingCiphertext(timeout_ms));
+    poison_error_ = error;
+    return std::unexpected(error);
+  }
+
  public:
   TlsTransport() noexcept = default;
   TlsTransport(const TlsClientConfig& client_cfg, std::string_view server_name) noexcept
@@ -429,7 +435,8 @@ class TlsTransport {
   }
   [[nodiscard]] Result<bool> StepHandshake(std::uint32_t timeout_ms = 50) noexcept {
     if (!tls_.has_value() || !tcp_.IsOpen()) return std::unexpected(Error::FromRuntime(RuntimeErrorCode::kInvalidState));
-    if (auto drove = tls_->DriveHandshake(); !drove) return std::unexpected(drove.error());
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    if (auto drove = tls_->DriveHandshake(); !drove) return FailTls(drove.error(), timeout_ms);
     if (auto flushed = FlushPendingCiphertext(timeout_ms); !flushed) return std::unexpected(flushed.error());
     if (tls_->IsHandshakeComplete()) return true;
     std::array<std::uint8_t, 16384> wire_buf{};
@@ -440,7 +447,7 @@ class TlsTransport {
     }
     if (*n == 0) return std::unexpected(Error::FromProto(ProtoErrorCode::kTlsHandshakeFailed));
     if (auto fed = tls_->FeedCiphertext(std::span<const std::uint8_t>{wire_buf.data(), *n}); !fed) {
-      return std::unexpected(fed.error());
+      return FailTls(fed.error(), detail::RemainingTimeoutMs(deadline, timeout_ms == 0));
     }
     if (auto flushed = FlushPendingCiphertext(timeout_ms); !flushed) return std::unexpected(flushed.error());
     return tls_->IsHandshakeComplete();
@@ -505,7 +512,7 @@ class TlsTransport {
     std::array<std::uint8_t, 16384> wire_buf{};
     for (;;) {
       auto plain = tls_->ReadPlaintext(out);
-      if (!plain) return std::unexpected(plain.error());
+      if (!plain) return FailTls(plain.error(), detail::RemainingTimeoutMs(deadline, zero_timeout));
       if (*plain > 0) {
         if (!deferred_flush_error_ && HasPendingCiphertext()) {
           if (auto flushed = FlushPendingCiphertext(0); !flushed && flushed.error() != Error::Timeout()) {
@@ -525,7 +532,7 @@ class TlsTransport {
       if (!wire_n) return std::unexpected(wire_n.error());
       if (*wire_n == 0) return std::unexpected(Error::FromProto(ProtoErrorCode::kTlsIoError));
       auto fed = tls_->FeedCiphertext(std::span<const std::uint8_t>{wire_buf.data(), *wire_n});
-      if (!fed) return std::unexpected(fed.error());
+      if (!fed) return FailTls(fed.error(), detail::RemainingTimeoutMs(deadline, timeout_ms == 0));
     }
   }
   void Close() noexcept {
@@ -537,7 +544,9 @@ class TlsTransport {
     tcp_.Close();
     ResetCipherState();
   }
-  [[nodiscard]] bool IsOpen() const noexcept { return tcp_.IsOpen() && tls_.has_value() && !poison_error_; }
+  [[nodiscard]] bool IsOpen() const noexcept {
+    return tcp_.IsOpen() && tls_.has_value() && !tls_->IsPeerClosed() && !poison_error_;
+  }
   [[nodiscard]] bool IsHandshakeComplete() const noexcept { return tls_.has_value() && tls_->IsHandshakeComplete(); }
   [[nodiscard]] AlpnProtocol NegotiatedAlpn() const noexcept {
     return tls_.has_value() ? tls_->NegotiatedAlpn() : AlpnProtocol::kNone;

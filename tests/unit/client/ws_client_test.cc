@@ -115,11 +115,14 @@ void ClientNegotiatesSubprotocol() noexcept {
 struct FeedAndCaptureTransport {
   std::vector<std::uint8_t> inbound{};
   std::size_t read_offset{0};
+  std::size_t capacity{65536};
   std::vector<std::uint8_t> wire{};
 
   [[nodiscard]] nexora::Result<std::size_t> WriteSome(std::span<const std::uint8_t> data, std::uint32_t) noexcept {
-    wire.insert(wire.end(), data.begin(), data.end());
-    return data.size();
+    if (wire.size() == capacity) return std::unexpected(nexora::Error::Timeout());
+    auto part = data.first(std::min(data.size(), capacity - wire.size()));
+    wire.insert(wire.end(), part.begin(), part.end());
+    return part.size();
   }
 
   [[nodiscard]] nexora::Result<std::size_t> ReadSome(std::span<std::uint8_t> out, std::uint32_t) noexcept {
@@ -168,10 +171,35 @@ void ProtocolErrorFlushesCloseFrame() noexcept {
 }
 }  // namespace
 int main() {
+  static_assert(nexora::detail::WebSocketConnectBudget(1000, 4) == 250);
+  static_assert(nexora::detail::WebSocketConnectBudget(1, 2) == 1);
+  static_assert(nexora::detail::WebSocketConnectBudget(0, 1) == 0);
   FlushPartialWriteCommitsProgress();
   DriveOnceEofClosesClient();
   ClientNegotiatesSubprotocol();
   ProtocolErrorFlushesCloseFrame();
+  {
+    nexora::WebSocketClient peer;
+    auto endpoint = nexora::Uri::Parse("ws://localhost/");
+    Check(endpoint && peer.Start(*endpoint));
+    nexora::Http1ServerCodec<> codec;
+    auto req = codec.DecodeRequest(peer.PendingOutput());
+    Check(req && *req && peer.ConsumeOutput(peer.PendingOutput().size()));
+    nexora::WebSocketServerSession session;
+    auto accepted = session.AcceptUpgrade((**req).message);
+    Check(accepted.has_value());
+    auto wire = codec.EncodeResponse(*accepted);
+    Check(wire && peer.Feed(wire->ReadableSpan()));
+    FeedAndCaptureTransport reply{.inbound = {0x88, 4, 3, 232, 'o', 'k'}};
+    reply.capacity = 3;
+    auto first = peer.DriveOnce(reply, 100);
+    Check(!first && first.error() == nexora::Error::Timeout() && reply.wire.size() == 3 && !peer.PendingOutput().empty());
+    reply.capacity = 128;
+    Check(peer.Flush(reply, 100) && peer.PendingOutput().empty());
+    auto decoder = nexora::WebSocketCodec<>::Server();
+    auto close = decoder.DecodeMessage(reply.wire);
+    Check(close && close->message && close->message->close_code == 1000 && close->message->payload.AsStringView() == "ok");
+  }
   nexora::WebSocketClient client;
   nexora::WebSocketServerSession server;
   nexora::Http1ServerCodec<> http1;
@@ -186,6 +214,7 @@ int main() {
   auto upgrade = server.AcceptUpgrade((**request).message);
   Check(upgrade.has_value());
   auto encoded = http1.EncodeResponse(*upgrade);
+  Check(response.AppendString("HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 100 Continue\r\n\r\n").has_value());
   Check(encoded.has_value() && response.Append(encoded->ReadableSpan()).has_value());
   Check(server
             .Send(nexora::WebSocketMessage{.kind = nexora::WebSocketMessageKind::kText,

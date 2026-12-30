@@ -6,12 +6,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <nexora/bytes/detail/fallible_storage.hpp>
 #include <nexora/http/message.hpp>
 #include <nexora/http2/frame.hpp>
 #include <string>
 #include <string_view>
 #include <uarch/core/bits/bit_word.hpp>
-#include <vector>
 
 namespace nexora {
 
@@ -182,7 +182,7 @@ struct Stream {
   std::int64_t recv_window{kHttp2DefaultWindowSize};
   std::uint64_t content_length{0};
   std::uint64_t data_bytes{0};
-  std::vector<std::uint8_t> body{};
+  detail::FallibleBuffer<std::uint8_t> body{};
 
   void Reset(std::uint32_t stream_id, std::int64_t initial_send, std::int64_t initial_recv) noexcept {
     id = stream_id;
@@ -196,7 +196,7 @@ struct Stream {
     recv_window = initial_recv;
     content_length = 0;
     data_bytes = 0;
-    body.clear();
+    body.Clear();
   }
 
   [[nodiscard]] StreamPhase Phase() const noexcept { return word.get<^^StreamWordSpec::phase>(); }

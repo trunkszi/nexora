@@ -133,6 +133,9 @@ void LateCqeRetiresParkedFd(LateRoute kind) {
   Check(ring->Arm(9, uring::ops::PrepareNop()).has_value());
   Check(ring->WaitCompletions(1, std::chrono::seconds(1), hook).has_value());
   Check(hook.probe_fd >= 0 && transport.ParkedCount() == 1);
+  // A read timeout cancels only the read; the peer sees no EOF while the operation is parked.
+  std::array<std::uint8_t, 1> peer_byte{};
+  Check(::recv(sockets[1], peer_byte.data(), peer_byte.size(), MSG_DONTWAIT) == -1 && errno == EAGAIN);
   if (kind == LateRoute::kShared) {
     nexora::CompletionRoutes<> routes;
     nexora::detail::ForeignObserverScope<nexora::CompletionRoutes<>> scope(nullptr, routes);
@@ -146,6 +149,7 @@ void LateCqeRetiresParkedFd(LateRoute kind) {
   }
   Check(transport.ParkedCount() == 0);
   Check(::fcntl(sockets[0], F_GETFD) < 0);
+  Check(::recv(sockets[1], peer_byte.data(), peer_byte.size(), MSG_DONTWAIT) == 0);
   Check(::close(hook.probe_fd) == 0);
   Check(::close(sockets[1]) == 0);
 }
@@ -260,6 +264,34 @@ void AbandonedAndOverflowAcceptCloseFd() {
   }
 }
 
+// Every late completion closes its socket after the owner is gone, beyond any table capacity.
+void AbandonedSocketsCloseOnLateCqe() {
+  using nexora::detail::ParkedOperations;
+  constexpr std::uint64_t ring_instance = 46;
+  constexpr std::size_t operations = ParkedOperations::kCapacity + 300;
+  constexpr nexora::SocketConfig config{.rx_buffer_capacity = 1, .tx_buffer_capacity = 1};
+  const auto token = [](std::size_t slot) { return uring::MakeToken(static_cast<std::uint32_t>(slot), 0, 10, 2); };
+  std::array<int, operations> fds{};
+  {
+    ParkedOperations owner;
+    for (std::size_t slot = 0; slot < operations; ++slot) {
+      fds[slot] = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+      Check(fds[slot] >= 0);
+      auto operation = std::make_unique<nexora::detail::TransportOperation>();
+      operation->socket.emplace(nexora::IoUringSocket::FromRawFd(fds[slot], nexora::SocketWord::OpenWord().BeginOp(),
+                                                                 std::nullopt, std::nullopt, config));
+      owner.Park(token(slot), ring_instance, std::move(operation));
+    }
+  }
+  auto& registry = nexora::detail::SharedParkedRegistry();
+  for (std::size_t slot = 0; slot < operations; ++slot) {
+    Check(::fcntl(fds[slot], F_GETFD) != -1);
+    Check(registry.Retire(token(slot), ring_instance, -ECANCELED));
+    Check(::fcntl(fds[slot], F_GETFD) == -1 && errno == EBADF);
+  }
+  Check(registry.HasCapacity());
+}
+
 // 托管表满时提交读取会失去对迟到完成的回收能力。
 void FullParkRejectsRead() {
   auto ring = uring::Proactor::Create();
@@ -352,11 +384,34 @@ void SaturatedWriteRecovers() {
   for (std::size_t i = 0; i < payload.size(); ++i) Check(received[i] == payload[i]);
   Check(::close(sockets[1]) == 0);
 }
+void SqPollTimeoutKeepsSocket() {
+  auto ring = uring::Proactor::Builder().Entries(64).Mode(uring::ProactorMode::SqPoll({.thread_idle_ms = 1})).Build();
+  Check(ring.has_value());
+  for (const auto timeout : {5U, 20U}) {
+    for (unsigned attempt = 0; attempt < 200; ++attempt) {
+      std::array<int, 2> pair{};
+      Check(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, pair.data()) == 0);
+      nexora::detail::UringTransport transport(*ring);
+      Check(transport.Adopt(pair[0]).has_value());
+      std::array<std::uint8_t, 1> data{};
+      auto read = transport.ReadSome(data, timeout);
+      Check(!read && read.error() == nexora::Error::Timeout());
+      Check(transport.IsOpen() && ring->InFlight() == 0);
+      Check(::send(pair[1], "x", 1, MSG_NOSIGNAL) == 1);
+      Check(transport.ReadSome(data, 1000) == 1U && data[0] == 'x');
+      Check(::close(pair[1]) == 0);
+    }
+  }
+  auto route = nexora::detail::PrivateRingRoute();
+  Check(ring->ShutdownWith(route, std::chrono::seconds(5)).has_value());
+}
 }  // namespace
 int main() {
+  SqPollTimeoutKeepsSocket();
   FullParkRejectsRead();
   LateAcceptClosesFd();
   AbandonedAndOverflowAcceptCloseFd();
+  AbandonedSocketsCloseOnLateCqe();
   RefusedCqeMakesSocketCloseReady();
   RefusedConnectStaysClosed();
   SaturatedWriteRecovers();

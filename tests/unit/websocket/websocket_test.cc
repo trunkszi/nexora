@@ -362,6 +362,29 @@ void MessageHelpersFromCodec() {
 }  // namespace
 
 int main() {
+  {
+    auto client = nexora::WebSocketCodec<>::Client();
+    std::array<std::uint8_t, 127> ping{0x89, 125};
+    for (std::uint8_t i = 1; i <= 4; ++i) {
+      ping.back() = i;
+      Check(client.DecodeMessage(ping).has_value(), "burst");
+    }
+    auto server = nexora::WebSocketCodec<>::Server();
+    auto pong = server.DecodeMessage(client.PendingControl());
+    Check(
+        pong && pong->message && pong->consumed == client.PendingControl().size() && pong->message->payload.Span().back() == 4,
+        "latest pong");
+    Check(!client.EncodeMessage(
+              {.kind = nexora::WebSocketMessageKind::kClose, .payload = nexora::Bytes::CopyFromString("reason")}),
+          "reason needs code");
+  }
+  for (auto prefix : {0xe080, 0xeda0, 0xf08f, 0xf490, 0xf141}) {
+    auto client = nexora::WebSocketCodec<>::Client();
+    const std::array<std::uint8_t, 4> frame{0x01, 4, static_cast<std::uint8_t>(prefix >> 8), static_cast<std::uint8_t>(prefix)};
+    Check(client.DecodeMessage(std::span(frame).first(3)).has_value(), "incomplete lead");
+    auto bad = client.DecodeMessage(std::span(frame).last(1));
+    Check(!bad && Proto(bad.error(), nexora::ProtoErrorCode::kWebSocketInvalidUtf8), "invalid UTF8 before frame end");
+  }
   MessageHelpersFromCodec();
   UnsupportedVersionErrorCode();
   DecodeFailureQueuesCloseFrame();

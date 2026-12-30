@@ -273,18 +273,21 @@ struct KernelRunner {
   }
 #if defined(__x86_64__)
   template <typename... Args>
-  [[gnu::target("arch=x86-64-v3"), gnu::always_inline]] static decltype(auto) operator()(uarch::X86V3 token,
-                                                                                         Args... args) noexcept {
+  [[gnu::target("avx,avx2,bmi,bmi2,f16c,fma,lzcnt,movbe,popcnt,sse3,ssse3,sse4.1,sse4.2"),
+    gnu::always_inline]] static decltype(auto) operator()(uarch::X86V3 token, Args... args) noexcept {
     return Kernel::operator()(token, args...);
   }
   template <typename... Args>
-  [[gnu::target("arch=x86-64-v3"), gnu::always_inline]] static decltype(auto) operator()(uarch::X86V3SlowPdep token,
-                                                                                         Args... args) noexcept {
+  [[gnu::target("avx,avx2,bmi,bmi2,f16c,fma,lzcnt,movbe,popcnt,sse3,ssse3,sse4.1,sse4.2"),
+    gnu::always_inline]] static decltype(auto)
+  operator()(uarch::X86V3SlowPdep token, Args... args) noexcept {
     return Kernel::operator()(token, args...);
   }
   template <typename... Args>
-  [[gnu::target("arch=x86-64-v4"), gnu::always_inline]] static decltype(auto) operator()(uarch::X86V4 token,
-                                                                                         Args... args) noexcept {
+  [[gnu::target(
+        "avx,avx2,avx512f,avx512bw,avx512cd,avx512dq,avx512vl,bmi,bmi2,f16c,fma,lzcnt,movbe,popcnt,sse3,ssse3,sse4.1,sse4.2"),
+    gnu::always_inline]] static decltype(auto)
+  operator()(uarch::X86V4 token, Args... args) noexcept {
     return Kernel::operator()(token, args...);
   }
 #endif

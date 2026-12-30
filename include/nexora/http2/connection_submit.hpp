@@ -63,6 +63,7 @@ inline Result<std::uint32_t> Http2Connection::OpenStream() noexcept {
 inline Result<void> Http2Connection::SubmitRequestHeaders(std::uint32_t stream_id, Method method, std::string_view scheme,
                                                           std::string_view authority, std::string_view path,
                                                           const Headers<>& headers, bool end_stream) noexcept {
+  if (broken_) return Broken();
   if (role_ != Http2Role::kClient) {
     return Err(ProtoErrorCode::kInvalidArgument);
   }
@@ -74,31 +75,40 @@ inline Result<void> Http2Connection::SubmitRequestHeaders(std::uint32_t stream_i
       path.size() > Http2PathText::Capacity()) {
     return Err(ProtoErrorCode::kBufferOverflow);
   }
+  // No HEADERS reached the wire, so release the reservation locally without an RST.
+  const auto field_error = [slot](Error error) noexcept -> Result<void> {
+    if (error.SysErrno() == ENOMEM) slot->SetPhase(StreamPhase::kClosed);
+    return std::unexpected(error);
+  };
   auto& fields = *tx_fields_;
   std::size_t count = 0;
   auto method_field = PushField(fields, count, ":method", MethodAsStr(method));
   if (!method_field) {
-    return std::unexpected(method_field.error());
+    return field_error(method_field.error());
   }
   count = *method_field;
-  auto scheme_field = PushField(fields, count, ":scheme", scheme);
-  if (!scheme_field) {
-    return std::unexpected(scheme_field.error());
+  if (method == Method::kConnect) {
+    if (authority.empty() || !path.empty() || !scheme.empty()) return Err(ProtoErrorCode::kHttp2ProtocolError);
+  } else {
+    auto scheme_field = PushField(fields, count, ":scheme", scheme);
+    if (!scheme_field) {
+      return field_error(scheme_field.error());
+    }
+    count = *scheme_field;
+    auto path_field = PushField(fields, count, ":path", path);
+    if (!path_field) {
+      return field_error(path_field.error());
+    }
+    count = *path_field;
   }
-  count = *scheme_field;
-  auto path_field = PushField(fields, count, ":path", path);
-  if (!path_field) {
-    return std::unexpected(path_field.error());
-  }
-  count = *path_field;
   auto authority_field = PushField(fields, count, ":authority", authority);
   if (!authority_field) {
-    return std::unexpected(authority_field.error());
+    return field_error(authority_field.error());
   }
   count = *authority_field;
   auto extra = AppendHeaders(fields, count, headers);
   if (!extra) {
-    return std::unexpected(extra.error());
+    return field_error(extra.error());
   }
   if (auto wrote = EmitHeaders(stream_id, std::span<const HeaderField>(fields.data(), *extra), end_stream); !wrote) {
     return wrote;
@@ -114,10 +124,11 @@ inline Result<void> Http2Connection::SubmitRequestHeaders(std::uint32_t stream_i
 
 inline Result<void> Http2Connection::SubmitResponseHeaders(std::uint32_t stream_id, StatusCode status, const Headers<>& headers,
                                                            bool end_stream) noexcept {
+  if (broken_) return Broken();
   if (role_ != Http2Role::kServer) {
     return Err(ProtoErrorCode::kInvalidArgument);
   }
-  if (status.AsU16() == StatusCode::kSwitchingProtocols) {
+  if ((end_stream && status.IsInformational()) || status.AsU16() == StatusCode::kSwitchingProtocols) {
     return Err(ProtoErrorCode::kHttp2ProtocolError);
   }
   auto* slot = Find(stream_id);
@@ -210,11 +221,13 @@ inline Result<std::size_t> Http2Connection::SubmitData(std::uint32_t stream_id, 
 }
 
 inline Result<void> Http2Connection::SubmitTrailers(std::uint32_t stream_id, const Headers<>& trailers) noexcept {
+  if (broken_) return Broken();
   auto* slot = Find(stream_id);
   if (slot == nullptr || !slot->SentHeaders() || slot->EndedOut()) {
     return Err(ProtoErrorCode::kHttp2StreamClosed);
   }
   auto& fields = *tx_fields_;
+  if (trailers.Get("content-length")) return Err(ProtoErrorCode::kHttp2ProtocolError);
   auto count = AppendHeaders(fields, 0, trailers);
   if (!count) {
     return std::unexpected(count.error());
@@ -227,6 +240,7 @@ inline Result<void> Http2Connection::SubmitTrailers(std::uint32_t stream_id, con
 }
 
 inline Result<void> Http2Connection::SubmitRstStream(std::uint32_t stream_id, Http2ErrorCode error_code) noexcept {
+  if (broken_) return Broken();
   auto* slot = Find(stream_id);
   const auto phase = slot == nullptr ? StreamPhase::kFree : slot->Phase();
   if (slot == nullptr || phase == StreamPhase::kClosed || phase == StreamPhase::kFree) {
@@ -240,6 +254,7 @@ inline Result<void> Http2Connection::SubmitRstStream(std::uint32_t stream_id, Ht
 }
 
 inline Result<void> Http2Connection::SubmitWindowUpdate(std::uint32_t stream_id, std::uint32_t increment) noexcept {
+  if (broken_) return Broken();
   if (increment == 0) {
     return Err(ProtoErrorCode::kHttp2ProtocolError);
   }
@@ -285,6 +300,7 @@ inline void Http2Connection::ReplenishConnectionWindow(bool force) noexcept {
 }
 
 inline Result<void> Http2Connection::SubmitPing(std::uint64_t opaque_data, bool ack) noexcept {
+  if (broken_) return Broken();
   std::array<std::uint8_t, 8> payload{};
   for (int shift = 7; shift >= 0; --shift) {
     payload[static_cast<std::size_t>(7 - shift)] = static_cast<std::uint8_t>((opaque_data >> (shift * 8)) & 0xffU);
@@ -294,6 +310,7 @@ inline Result<void> Http2Connection::SubmitPing(std::uint64_t opaque_data, bool 
 }
 
 inline Result<void> Http2Connection::SubmitGoaway(std::uint32_t last_stream_id, Http2ErrorCode error_code) noexcept {
+  if (broken_) return Broken();
   if (goaway_sent_) {
     return Err(ProtoErrorCode::kHttp2ProtocolError);
   }
@@ -335,6 +352,11 @@ inline Http2Read Http2Connection::FeedBytes(std::span<const std::uint8_t> wire_b
     const auto before = in_len_;
     auto drained = DrainInput();
     if (!drained) {
+      // A partially decoded frame may already have advanced compression and flow state.
+      if (drained.error().SysErrno() == ENOMEM) {
+        broken_ = true;
+        broken_error_ = drained.error();
+      }
       return Http2Read::Fail(drained.error(), wire_bytes.size());
     }
     if (ingress_paused_) {
@@ -361,6 +383,7 @@ inline Http2Read Http2Connection::FeedBytes(std::span<const std::uint8_t> wire_b
 template <std::size_t StagingCap, typename StepFn>
 inline Result<void> Http2Connection::DrainIngress(BytesMut<StagingCap>& staged, std::span<const std::uint8_t> incoming,
                                                   StepFn&& step) noexcept {
+  if (broken_) return Broken();
   if (!staged.Empty() && !incoming.empty()) {
     if (auto appended = staged.Append(incoming); !appended) {
       return appended;

@@ -1,0 +1,2 @@
+# The seeds are protocol bytes. A line ending conversion would break them.
+corpus/** -text -whitespace

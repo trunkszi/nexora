@@ -27,6 +27,40 @@ int ExpectGoaway(std::span<const std::uint8_t> wire, std::uint32_t code) {
   return 0;
 }
 
+int PriorityDependencies() {
+  using T = nexora::Http2FrameType;
+  using nexora::test::Fail;
+  constexpr auto protocol = nexora::Error::FromProto(nexora::ProtoErrorCode::kHttp2ProtocolError);
+  constexpr std::uint32_t stream = 0x01020305U;
+  int failure = 0;
+  for (const auto type : {T::kHeaders, T::kPriority}) {
+    const bool headers = type == T::kHeaders;
+    for (const auto exclusive : {0U, 0x80000000U}) {
+      for (const auto dependency : {0U, 0x00020305U, stream}) {
+        nexora::test::Link link;
+        if (const int line = link.Handshake()) return line;
+        // Follow the priority fields with a valid GET so only the dependency can cause rejection.
+        std::array<std::uint8_t, 12> payload{0, 0, 0, 0, 15, 0x82, 0x87, 0x84, 1, 2, 'e', 'x'};
+        nexora::WriteU32(payload, dependency | exclusive);
+        const auto wire = Frame(type, headers ? 0x25 : 0, stream, std::span(payload).first(headers ? payload.size() : 5));
+        const auto result = link.server.FeedBytes(wire);
+        if (dependency == stream) {
+          if (result.Ok() || result.ErrorValue().domain != protocol.domain || result.ErrorValue().code != protocol.code ||
+              nexora::test::PayloadCode(link.server, T::kGoaway) != 1)
+            failure = Fail(__LINE__);
+          continue;
+        }
+        if (!result || !link.server.PendingOutput().empty()) return Fail(__LINE__);
+        if (headers) {
+          const auto event = link.server.PollEvent();
+          if (!event || event->kind != nexora::Http2Event::Kind::kHeaders || event->stream_id != stream) return Fail(__LINE__);
+        }
+      }
+    }
+  }
+  return failure;
+}
+
 int NegativeWindowAndPartial() {
   nexora::test::Link link;
   if (const int line = link.Handshake()) return line;
@@ -175,7 +209,10 @@ int MalformedFrames() {
   auto encoded = nexora::HpackEncoder{}.Encode(std::span<const nexora::HeaderField>(&status, 1), block);
   if (!encoded) return nexora::test::Fail(__LINE__);
   const auto headers = Frame(nexora::Http2FrameType::kHeaders, 0x4, 1, std::span<const std::uint8_t>(block.data(), *encoded));
-  if (const int line = ExpectGoaway(headers, 0x1)) return line;
+  nexora::test::Link bad;
+  if (bad.Handshake() || !bad.server.FeedBytes(headers) ||
+      nexora::test::PayloadCode(bad.server, nexora::Http2FrameType::kRstStream) != 1)
+    return nexora::test::Fail(__LINE__);
   auto first = Frame(nexora::Http2FrameType::kHeaders, 0, 1, std::span<const std::uint8_t>(rst.data(), 1));
   auto empty = Frame(nexora::Http2FrameType::kContinuation, 0, 1, {});
   std::vector<std::uint8_t> burst = first;
@@ -401,8 +438,8 @@ int ShortBodyThenTrailers() {
   nexora::Headers<> trailers;
   if (!trailers.Add("x-t", "1") || !link.server.SubmitTrailers(*stream, trailers)) return nexora::test::Fail(__LINE__);
   const auto wire = std::vector<std::uint8_t>(link.server.PendingOutput().begin(), link.server.PendingOutput().end());
-  if (link.client.FeedBytes(wire)) return nexora::test::Fail(__LINE__);
-  const auto code = nexora::test::PayloadCode(link.client, nexora::Http2FrameType::kGoaway);
+  if (!link.client.FeedBytes(wire)) return nexora::test::Fail(__LINE__);
+  const auto code = nexora::test::PayloadCode(link.client, nexora::Http2FrameType::kRstStream);
   if (code != 0x1) return nexora::test::Fail(__LINE__);
   return 0;
 }
@@ -569,9 +606,122 @@ int HeaderListCapAndOverflowCalm() {
   return 0;
 }
 
+int Isolation() {
+  using T = nexora::Http2FrameType;
+  using nexora::test::Fail;
+  constexpr std::array<std::uint8_t, 3> get{0x82, 0x87, 0x84};
+  constexpr std::array<std::uint8_t, 8> eight{};
+  if (int line = ExpectGoaway(Frame(T::kPing, 0, 1, eight), 1)) return line;
+  if (int line = ExpectGoaway(Frame(T::kGoaway, 0, 1, eight), 1)) return line;
+  if (int line = ExpectGoaway(Frame(T::kRstStream, 0, 0, std::span(eight).first(4)), 1)) return line;
+  if (int line = ExpectGoaway(Frame(T::kPriority, 0, 0, std::span(eight).first(5)), 1)) return line;
+  for (auto t : {T::kHeaders, T::kData}) {
+    auto bytes = Frame(T::kHeaders, 4, 3, get);
+    auto skipped = Frame(t, 4, 1, get);
+    bytes.insert(bytes.end(), skipped.begin(), skipped.end());
+    if (int line = ExpectGoaway(bytes, 5)) return line;
+  }
+  {
+    nexora::test::Link link;
+    if (link.Handshake()) return Fail(__LINE__);
+    constexpr std::array<std::uint8_t, 12> push{0, 2, 0, 0, 0, 1, 0, 2, 0, 0, 0, 0};
+    if (link.client.FeedBytes(Frame(T::kSettings, 0, 0, push)) || nexora::test::PayloadCode(link.client, T::kGoaway) != 1)
+      return Fail(__LINE__);
+  }
+  {
+    auto bytes = Frame(T::kHeaders, 0, 1, get);
+    auto more = Frame(T::kContinuation, 0, 1, std::array<std::uint8_t, 1>{0x82});
+    for (int i = 0; i < 128; ++i) bytes.insert(bytes.end(), more.begin(), more.end());
+    if (int line = ExpectGoaway(bytes, 11)) return line;
+  }
+  {
+    nexora::test::Link link;
+    if (link.Handshake() || !link.server.FeedBytes(Frame(T::kHeaders, 4, 1, get))) return Fail(__LINE__);
+    auto rst = Frame(T::kRstStream, 0, 1, std::array<std::uint8_t, 4>{});
+    if (!link.server.FeedBytes(rst) || !link.server.FeedBytes(rst)) return Fail(__LINE__);
+    int resets = 0;
+    while (auto e = link.server.PollEvent())
+      if (e->kind == nexora::Http2Event::Kind::kStreamReset) ++resets;
+    if (resets != 1) return Fail(__LINE__);
+  }
+  {
+    nexora::test::Link link;
+    if (link.Handshake()) return Fail(__LINE__);
+    auto id = link.client.OpenStream();
+    if (!id || !link.client.SubmitRequestHeaders(*id, nexora::Method::kConnect, "", "ex:443", "", {}, false) || link.Pump())
+      return Fail(__LINE__);
+    if (link.server_events.back().authority != "ex:443" || link.server_events.back().method != nexora::Method::kConnect ||
+        link.server.SubmitResponseHeaders(*id, nexora::StatusCode{100}, {}, true) ||
+        !link.server.SubmitResponseHeaders(*id, nexora::StatusCode{200}, {}, false))
+      return Fail(__LINE__);
+  }
+  auto stream_error = [&](const std::vector<std::uint8_t>& wire, std::uint32_t window, std::uint32_t expected) {
+    nexora::Http2Limits limits;
+    limits.max_coalesced_body_bytes = 1;
+    nexora::Http2Settings settings;
+    settings.initial_window_size = window;
+    nexora::test::Link link{.server = nexora::Http2Connection(nexora::Http2Role::kServer, settings, limits)};
+    if (link.Handshake() || !link.server.FeedBytes(Frame(T::kHeaders, 4, 1, get))) return Fail(__LINE__);
+    if (!link.server.FeedBytes(wire) || nexora::test::PayloadCode(link.server, T::kRstStream) != expected ||
+        !link.server.FeedBytes(Frame(T::kHeaders, 5, 3, get)))
+      return Fail(__LINE__);
+    return 0;
+  };
+  const auto overflow = Frame(T::kWindowUpdate, 0, 1, std::array<std::uint8_t, 4>{127, 255, 255, 255});
+  const auto trailer = Frame(T::kHeaders, 5, 1, std::array<std::uint8_t, 4>{0x0f, 13, 1, '0'});
+  if (int line = stream_error(overflow, 65535, 3)) return line;
+  if (int line = stream_error(Frame(T::kData, 0, 1, get), 1, 3)) return line;
+  if (int line = stream_error(Frame(T::kData, 0, 1, get), 65535, 11)) return line;
+  if (int line = stream_error(trailer, 65535, 1)) return line;
+  for (auto type : {T::kHeaders, T::kData}) {
+    nexora::test::Link link;
+    if (link.Handshake()) return Fail(__LINE__);
+    for (std::uint32_t id = 1; id <= 2 * nexora::Http2Connection::kStreamCap + 1; id += 2) {
+      if (!link.server.FeedBytes(Frame(T::kHeaders, 5, id, get)) ||
+          !link.server.SubmitResponseHeaders(id, nexora::StatusCode{200}, {}, true))
+        return Fail(__LINE__);
+      while (link.server.PollEvent()) {
+      }
+      link.server.ConsumeOutput(link.server.PendingOutput().size());
+    }
+    if (link.server.FeedBytes(Frame(type, 4, 1, get)) || nexora::test::PayloadCode(link.server, T::kGoaway) != 5)
+      return Fail(__LINE__);
+  }
+  {
+    nexora::test::Link link;
+    if (link.Handshake()) return Fail(__LINE__);
+    constexpr std::array<std::uint8_t, 12> sizes{0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 128};
+    if (!link.client.FeedBytes(Frame(T::kSettings, 0, 0, sizes))) return Fail(__LINE__);
+    link.client.ConsumeOutput(link.client.PendingOutput().size());
+    for (int i = 0; i < 2; ++i) {
+      auto id = link.client.OpenStream();
+      if (!id || !link.client.SubmitRequestHeaders(*id, nexora::Method::kGet, "https", "ex", "/", {}, true))
+        return Fail(__LINE__);
+    }
+    auto first = nexora::DecodeFrame(link.client.PendingOutput());
+    if (!first || first->payload.size() < 3 || first->payload[0] != 0x20 || first->payload[1] != 0x3f ||
+        first->payload[2] != 97)
+      return Fail(__LINE__);
+    link.client.ConsumeOutput(link.client.PendingOutput().size());
+    constexpr std::array<std::uint8_t, 5> invalid_status{0x08, 3, '2', 'x', '0'};
+    if (!link.client.FeedBytes(Frame(T::kHeaders, 5, 1, invalid_status)) ||
+        nexora::test::PayloadCode(link.client, T::kRstStream) != 1 ||
+        !link.client.FeedBytes(Frame(T::kHeaders, 5, 3, std::array<std::uint8_t, 1>{0x88})))
+      return Fail(__LINE__);
+    auto reset = link.client.PollEvent();
+    auto sibling = link.client.PollEvent();
+    if (!reset || reset->kind != nexora::Http2Event::Kind::kStreamReset || !sibling || sibling->stream_id != 3 ||
+        sibling->status.Code() != 200)
+      return Fail(__LINE__);
+  }
+  return 0;
+}
+
 }  // namespace
 
 int main() {
+  if (const int line = PriorityDependencies()) return line;
+  if (const int line = Isolation()) return line;
   if (const int line = HeaderListCapAndOverflowCalm()) return line;
   if (const int line = NegativeWindowAndPartial()) return line;
   if (const int line = GrpcTrailers()) return line;

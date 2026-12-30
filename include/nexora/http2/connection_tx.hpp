@@ -57,9 +57,15 @@ inline Http2Connection::Http2Connection(Http2Role role, Http2Settings local_sett
       rx_block_(PinnedBytes::Allocate(limits_.header_block_bytes)),
       data_arena_(PinnedBytes::Allocate(
           std::max<std::size_t>(std::size_t{65536}, static_cast<std::size_t>(local_.max_frame_size) * 4U))),
-      events_(std::make_unique<std::array<Http2Event, kEventCap>>()),
-      tx_fields_(std::make_unique<std::array<HeaderField, kFieldScratchCap>>()),
-      rx_fields_(std::make_unique<std::array<HeaderField, kFieldScratchCap>>()) {}
+      events_(new (std::nothrow) std::array<Http2Event, kEventCap>{}),
+      tx_fields_(new (std::nothrow) std::array<HeaderField, kFieldScratchCap>{}),
+      rx_fields_(new (std::nothrow) std::array<HeaderField, kFieldScratchCap>{}) {
+  if (!in_.data() || !out_.data() || !tx_block_.data() || !rx_block_.data() || !data_arena_.data() || !events_ || !tx_fields_ ||
+      !rx_fields_) {
+    broken_ = true;
+    broken_error_ = Error::FromErrno(ENOMEM);
+  }
+}
 
 inline Result<void> Http2Connection::Broken() const noexcept { return std::unexpected(broken_error_); }
 
@@ -168,8 +174,8 @@ inline Stream* Http2Connection::Allocate(std::uint32_t stream_id) noexcept {
     return nullptr;
   }
   auto& stored = streams_[*slot];
-  if (stored.Phase() == StreamPhase::kClosed && PeerStream(stored.id)) {
-    evicted_peer_ = std::max(evicted_peer_, stored.id);
+  if (stored.RstSent()) {
+    RememberReset(stored.id);
   }
   stored.Reset(stream_id, static_cast<std::int64_t>(peer_.initial_window_size),
                static_cast<std::int64_t>(local_.initial_window_size));
@@ -266,9 +272,8 @@ inline Result<std::size_t> Http2Connection::PushField(std::span<HeaderField> fie
   if (count >= fields.size()) {
     return Err<std::size_t>(ProtoErrorCode::kBufferOverflow);
   }
-  if (!fields[count].name.TryAssign(name) || !fields[count].value.TryAssign(value)) {
-    return Err<std::size_t>(ProtoErrorCode::kBufferOverflow);
-  }
+  if (auto r = fields[count].name.TryAssign(name); !r) return std::unexpected(r.error());
+  if (auto r = fields[count].value.TryAssign(value); !r) return std::unexpected(r.error());
   return count + 1U;
 }
 
@@ -358,7 +363,7 @@ inline Result<void> Http2Connection::EmitHeaders(std::uint32_t stream_id, std::s
     return Err(ProtoErrorCode::kHttp2ProtocolError);
   }
   auto trial = encoder_;
-  auto encoded = trial.Encode(fields, tx_block_.Span());
+  auto encoded = trial.EncodeInPlace(fields, tx_block_.Span());
   if (!encoded) {
     return std::unexpected(encoded.error());
   }
@@ -431,7 +436,7 @@ inline Result<void> Http2Connection::PushComplete(Stream& slot) noexcept {
   event.end_stream = true;
   if (!slot.body.empty()) {
     event.data.AssignOwned(std::move(slot.body));
-    slot.body.clear();
+    slot.body.Clear();
   }
   BindPayload(event);
   return PushEvent(std::move(event));

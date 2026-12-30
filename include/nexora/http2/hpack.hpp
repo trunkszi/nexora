@@ -350,9 +350,8 @@ template <std::size_t InlineCap, std::size_t MaxCap>
   const std::size_t used = length->used + length->value;
   const auto bytes = in.subspan(length->used, length->value);
   if (!huffman) {
-    if (!dst.TryAssign(std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()))) {
-      return std::unexpected(Error::FromProto(ProtoErrorCode::kBufferOverflow));
-    }
+    if (auto r = dst.TryAssign(std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size())); !r)
+      return std::unexpected(r.error());
     return used;
   }
   const auto limit = std::min<std::size_t>(scratch.size(), MaxCap);
@@ -360,9 +359,8 @@ template <std::size_t InlineCap, std::size_t MaxCap>
   if (!size) {
     return std::unexpected(size.error());
   }
-  if (!dst.TryAssign(std::string_view(reinterpret_cast<const char*>(scratch.data()), *size))) {
-    return std::unexpected(Error::FromProto(ProtoErrorCode::kBufferOverflow));
-  }
+  if (auto r = dst.TryAssign(std::string_view(reinterpret_cast<const char*>(scratch.data()), *size)); !r)
+    return std::unexpected(r.error());
   return used;
 }
 
@@ -381,32 +379,35 @@ class HpackEncoder {
   void SetMaxTableSize(std::size_t peer_max) noexcept {
     const auto clamped = static_cast<std::uint32_t>(std::min(peer_max, HpackTable::kMaxBytes));
     table_.Resize(clamped);
-    if (clamped == signaled_ && pending_n_ == 0) {
-      return;
-    }
-    if (pending_n_ > 0 && pending_[pending_n_ - 1U] == clamped) {
-      return;
-    }
-    if (pending_n_ == pending_.size()) {
-      pending_[pending_n_ - 1U] = clamped;
-      return;
-    }
-    pending_[pending_n_++] = clamped;
+    // A temporary shrink evicts entries even when the final limit returns to its original value.
+    minimum_ = pending_ ? std::min(minimum_, clamped) : clamped;
+    pending_ = minimum_ != signaled_ || clamped != signaled_;
   }
 
   [[nodiscard]] Result<std::size_t> Encode(std::span<const HeaderField> fields, std::span<std::uint8_t> out) noexcept {
+    auto trial = *this;
+    auto result = trial.EncodeInPlace(fields, out);
+    if (result) *this = trial;
+    return result;
+  }
+
+ private:
+  friend class Http2Connection;
+  // The connection already stages a copy until the complete block fits its output queue.
+  [[nodiscard]] Result<std::size_t> EncodeInPlace(std::span<const HeaderField> fields, std::span<std::uint8_t> out) noexcept {
     std::size_t used = 0;
-    for (std::uint8_t i = 0; i < pending_n_; ++i) {
-      auto wrote = HpackWriteInt(pending_[i], 5, std::uint8_t{0x20}, out.subspan(used));
-      if (!wrote) {
-        return wrote;
+    if (pending_) {
+      if (minimum_ != table_.limit) {
+        auto first = HpackWriteInt(minimum_, 5, 0x20, out);
+        if (!first) return first;
+        used = *first;
       }
-      used += *wrote;
+      auto last = HpackWriteInt(table_.limit, 5, 0x20, out.subspan(used));
+      if (!last) return last;
+      used += *last;
+      signaled_ = table_.limit;
+      pending_ = false;
     }
-    if (pending_n_ > 0) {
-      signaled_ = pending_[pending_n_ - 1U];
-    }
-    pending_n_ = 0;
     for (const auto& field : fields) {
       const std::string_view name = field.name;
       const std::string_view value = field.value;
@@ -449,11 +450,10 @@ class HpackEncoder {
     return used;
   }
 
- private:
   HpackTable table_{};
-  std::array<std::uint32_t, 4> pending_{};
+  std::uint32_t minimum_{};
   std::uint32_t signaled_{4096};
-  std::uint8_t pending_n_{0};
+  bool pending_{};
 };
 
 /** @brief RFC 7541 decoder. `max_table_size` is the largest size update this peer may send. */
@@ -467,13 +467,24 @@ class HpackDecoder {
   }
 
   [[nodiscard]] Result<std::size_t> Decode(std::span<const std::uint8_t> block, std::span<HeaderField> out) noexcept {
+    auto count = DecodeBlock(block, out);
+    if (count && *count > out.size()) return std::unexpected(Error::FromProto(ProtoErrorCode::kBufferOverflow));
+    return count;
+  }
+
+ private:
+  friend class Http2Connection;
+  // Decode past the field limit to preserve compression state for sibling streams.
+  [[nodiscard]] Result<std::size_t> DecodeBlock(std::span<const std::uint8_t> block, std::span<HeaderField> out) noexcept {
+    HeaderField discard{};
+    unsigned updates = 0;
     std::size_t pos = 0;
     std::size_t count = 0;
     bool saw_field = false;
     while (pos < block.size()) {
       const auto lead = block[pos];
       if ((lead & 0xe0U) == 0x20U) {
-        if (saw_field) {
+        if (saw_field || ++updates > 2) {
           return std::unexpected(Error::FromProto(ProtoErrorCode::kHttp2CompressionError));
         }
         auto update = HpackReadInt(block.subspan(pos), 5);
@@ -485,9 +496,7 @@ class HpackDecoder {
         continue;
       }
       saw_field = true;
-      if (count >= out.size()) {
-        return std::unexpected(Error::FromProto(ProtoErrorCode::kBufferOverflow));
-      }
+      auto& dst = count < out.size() ? out[count] : discard;
       if ((lead & 0x80U) != 0) {
         auto index = HpackReadInt(block.subspan(pos), 7);
         if (!index) {
@@ -497,9 +506,8 @@ class HpackDecoder {
         if (!field) {
           return std::unexpected(field.error());
         }
-        if (!out[count].name.TryAssign(field->name) || !out[count].value.TryAssign(field->value)) {
-          return std::unexpected(Error::FromProto(ProtoErrorCode::kBufferOverflow));
-        }
+        if (auto r = dst.name.TryAssign(field->name); !r) return std::unexpected(r.error());
+        if (auto r = dst.value.TryAssign(field->value); !r) return std::unexpected(r.error());
         ++count;
         pos += index->used;
         continue;
@@ -515,7 +523,7 @@ class HpackDecoder {
         if (pos > block.size()) {
           return std::unexpected(Error::FromProto(ProtoErrorCode::kHttp2CompressionError));
         }
-        auto name_used = HpackDecodeInto(block.subspan(pos), out[count].name, scratch_);
+        auto name_used = HpackDecodeInto(block.subspan(pos), dst.name, scratch_);
         if (!name_used) {
           return std::unexpected(name_used.error());
         }
@@ -525,27 +533,24 @@ class HpackDecoder {
         if (!field) {
           return std::unexpected(field.error());
         }
-        if (!out[count].name.TryAssign(field->name)) {
-          return std::unexpected(Error::FromProto(ProtoErrorCode::kBufferOverflow));
-        }
+        if (auto r = dst.name.TryAssign(field->name); !r) return std::unexpected(r.error());
       }
-      auto value_used = HpackDecodeInto(block.subspan(pos), out[count].value, scratch_);
+      auto value_used = HpackDecodeInto(block.subspan(pos), dst.value, scratch_);
       if (!value_used) {
         return std::unexpected(value_used.error());
       }
       pos += *value_used;
-      if (out[count].name.empty()) {
+      if (dst.name.empty()) {
         return std::unexpected(Error::FromProto(ProtoErrorCode::kHttp2CompressionError));
       }
       if (incremental) {
-        table_.Insert(out[count].name, out[count].value);
+        table_.Insert(dst.name, dst.value);
       }
       ++count;
     }
     return count;
   }
 
- private:
   HpackTable table_{};
   std::array<std::uint8_t, HeaderValueText::Capacity()> scratch_{};
   std::uint32_t max_allowed_;

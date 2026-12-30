@@ -81,12 +81,6 @@ namespace nexora::http1_detail {
   }
 }
 
-[[nodiscard]] inline bool ForbiddenTrailer(std::string_view name) noexcept {
-  return AsciiEqualsIgnoreCase(name, "content-length") || AsciiEqualsIgnoreCase(name, "transfer-encoding") ||
-         AsciiEqualsIgnoreCase(name, "host") || AsciiEqualsIgnoreCase(name, "connection") ||
-         AsciiEqualsIgnoreCase(name, "upgrade");
-}
-
 [[nodiscard]] inline Result<std::size_t> ParseChunkSize(std::string_view size_line) noexcept {
   const auto semi = size_line.find(';');
   std::string_view size_text = (semi == std::string_view::npos) ? size_line : size_line.substr(0, semi);
@@ -191,7 +185,7 @@ class BodyFeed {
     if (head_len > max_meta) {
       return std::unexpected(Error::FromProto(ProtoErrorCode::kHttp1MessageTooLarge));
     }
-    meta_ = head_len;
+
     max_meta_ = max_meta;
     if (framing.kind == Framing::Kind::kAbsent) {
       phase_ = Phase::kDone;
@@ -264,7 +258,7 @@ class BodyFeed {
       if (phase_ == Phase::kLine || phase_ == Phase::kTrailer) {
         bool got = false;
         while (used < in.size()) {
-          if (meta_ + line_len_ + 1 > max_meta_ || line_len_ >= line_.size()) {
+          if (line_len_ >= line_.size()) {
             return std::unexpected(Error::FromProto(ProtoErrorCode::kHttp1MessageTooLarge));
           }
           line_[line_len_++] = in[used++];
@@ -277,11 +271,16 @@ class BodyFeed {
         if (!got) {
           return std::optional<BodyReady>{};
         }
-        meta_ += line_len_;
+
         const std::size_t text_len = line_len_ - 2;
         const std::string_view text(reinterpret_cast<const char*>(line_.data()), text_len);
         line_len_ = 0;
         if (phase_ == Phase::kLine) {
+          // Body length bounds ordinary chunks. Charge extensions separately to bound optional metadata.
+          if (const auto semi = text.find(';'); semi != text.npos) {
+            meta_ += text.size() - semi;
+            if (meta_ > max_meta_) return std::unexpected(Error::FromProto(ProtoErrorCode::kHttp1MessageTooLarge));
+          }
           auto size = ParseChunkSize(text);
           if (!size.has_value()) {
             return std::unexpected(size.error());
@@ -290,6 +289,7 @@ class BodyFeed {
             return std::unexpected(Error::FromProto(ProtoErrorCode::kHttp1MessageTooLarge));
           }
           if (*size == 0) {
+            meta_ = 0;
             phase_ = Phase::kTrailer;
           } else {
             expect_ = *size;
@@ -298,6 +298,8 @@ class BodyFeed {
         } else if (text_len == 0) {
           phase_ = Phase::kDone;
         } else {
+          meta_ += text.size() + 2;
+          if (meta_ > max_meta_) return std::unexpected(Error::FromProto(ProtoErrorCode::kHttp1MessageTooLarge));
           auto field = ParseField(text);
           if (!field.has_value()) {
             return std::unexpected(field.error());
@@ -315,7 +317,9 @@ class BodyFeed {
       return std::unexpected(Error::FromProto(ProtoErrorCode::kHttp1ParseError));
     }
     BodyReady ready;
-    ready.body = Bytes::CopyFromSlice(std::span<const std::uint8_t>(body_.data(), body_len_));
+    auto copied = Bytes::TryCopyFromSlice(std::span<const std::uint8_t>(body_.data(), body_len_));
+    if (!copied) return std::unexpected(copied.error());
+    ready.body = std::move(*copied);
     ready.trailers = std::move(trailers_);
     ready.consumed = used;
     Reset();
@@ -327,7 +331,9 @@ class BodyFeed {
       return std::unexpected(Error::FromProto(ProtoErrorCode::kHttp1ParseError));
     }
     BodyReady ready;
-    ready.body = Bytes::CopyFromSlice(std::span<const std::uint8_t>(body_.data(), body_len_));
+    auto copied = Bytes::TryCopyFromSlice(std::span<const std::uint8_t>(body_.data(), body_len_));
+    if (!copied) return std::unexpected(copied.error());
+    ready.body = std::move(*copied);
     ready.trailers = std::move(trailers_);
     ready.consumed = 0;
     Reset();

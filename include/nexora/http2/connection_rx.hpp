@@ -39,12 +39,14 @@ inline std::size_t Http2Connection::FramesNeeded(const Http2FrameHeader& header,
   return SlotsFor(header);
 }
 
-inline std::size_t Http2Connection::ControlBytesNeeded(const Http2FrameHeader& header,
-                                                       std::span<const std::uint8_t> payload) const noexcept {
+inline Result<std::size_t> Http2Connection::ControlBytesNeeded(const Http2FrameHeader& header,
+                                                               std::span<const std::uint8_t> payload) const noexcept {
+  // At the burst limit a reset becomes GOAWAY, which needs four more bytes.
+  const auto reset_bytes = kHttp2FrameHeaderSize + (peer_rsts_ >= kMaxRapidResetBurst ? 8uz : 4uz);
   if (cont_open_) {
     if (header.type == Http2FrameType::kContinuation && header.stream_id == cont_stream_ &&
-        header.Has(Http2FrameFlags::kEndHeaders) && refuse_rst_) {
-      return kHttp2FrameHeaderSize + 4uz;
+        header.Has(Http2FrameFlags::kEndHeaders) && !drop_after_decode_) {
+      return reset_bytes;
     }
     return 0uz;
   }
@@ -56,7 +58,7 @@ inline std::size_t Http2Connection::ControlBytesNeeded(const Http2FrameHeader& h
     if (!updated) {
       return 0uz;
     }
-    if (role_ == Http2Role::kClient && SettingListed(payload, Http2SettingId::kEnablePush) && updated->enable_push != 0) {
+    if (role_ == Http2Role::kClient && EnablesPush(payload)) {
       return 0uz;
     }
     const auto delta =
@@ -72,15 +74,17 @@ inline std::size_t Http2Connection::ControlBytesNeeded(const Http2FrameHeader& h
     }
     return 0uz;
   }
-  if (header.type == Http2FrameType::kHeaders && header.Has(Http2FrameFlags::kEndHeaders) && header.stream_id != 0 &&
-      Find(header.stream_id) == nullptr && !KnownClosed(header.stream_id) && role_ == Http2Role::kServer &&
-      PeerStream(header.stream_id) && header.stream_id > last_peer_) {
-    const bool above_goaway = goaway_sent_ && header.stream_id > goaway_last_sent_;
-    const bool crowded = CountActive(false) >= local_.max_concurrent_streams || !CanAllocate();
-    if (above_goaway || crowded) {
-      return kHttp2FrameHeaderSize + 4uz;
+  if (header.stream_id == 0) return 0uz;
+  if (header.type == Http2FrameType::kHeaders && header.Has(Http2FrameFlags::kEndHeaders)) {
+    if (OutputFree() < reset_bytes) {
+      auto admit = CanAdmitWithoutReset(header, payload);
+      if (!admit) return std::unexpected(admit.error());
+      if (*admit) return 0uz;
     }
+    return reset_bytes;
   }
+  if (header.type == Http2FrameType::kData || header.type == Http2FrameType::kWindowUpdate) return reset_bytes;
+  if (header.type == Http2FrameType::kRstStream && peer_rsts_ >= kMaxRapidResetBurst) return reset_bytes;
   return 0uz;
 }
 
@@ -94,10 +98,10 @@ inline bool Http2Connection::LocalStream(std::uint32_t stream_id) const noexcept
   return role_ == Http2Role::kClient ? odd : !odd;
 }
 
-inline bool Http2Connection::SettingListed(std::span<const std::uint8_t> payload, Http2SettingId id) noexcept {
+inline bool Http2Connection::EnablesPush(std::span<const std::uint8_t> payload) noexcept {
   for (std::size_t i = 0; i + 5 < payload.size(); i += 6) {
     const auto got = LoadBe16(payload.data() + i);
-    if (got == std::to_underlying(id)) {
+    if (got == std::to_underlying(Http2SettingId::kEnablePush) && LoadBe32(payload.data() + i + 2) != 0) {
       return true;
     }
   }
@@ -114,7 +118,7 @@ inline Result<std::span<const std::uint8_t>> Http2Connection::StripFrame(const H
     payload = payload.subspan(1, payload.size() - 1U - payload[0]);
   }
   if (priority && header.Has(Http2FrameFlags::kPriorityFlag)) {
-    if (payload.size() < 5) {
+    if (payload.size() < 5 || (ReadU32(payload) & kStreamIdLimit) == header.stream_id) {
       return PeerFailAs<std::span<const std::uint8_t>>(ProtoErrorCode::kHttp2ProtocolError);
     }
     payload = payload.subspan(5);
@@ -202,7 +206,7 @@ inline Result<void> Http2Connection::OnSettings(std::span<const std::uint8_t> pa
   if (!updated) {
     return PeerFail(static_cast<ProtoErrorCode>(updated.error().code));
   }
-  if (role_ == Http2Role::kClient && SettingListed(payload, Http2SettingId::kEnablePush) && updated->enable_push != 0) {
+  if (role_ == Http2Role::kClient && EnablesPush(payload)) {
     return PeerFail(ProtoErrorCode::kHttp2ProtocolError);
   }
   const auto delta =
@@ -210,7 +214,10 @@ inline Result<void> Http2Connection::OnSettings(std::span<const std::uint8_t> pa
   if (auto applied = ApplyWindowDelta(delta); !applied) {
     return applied;
   }
-  encoder_.SetMaxTableSize(updated->header_table_size);
+  for (std::size_t i = 0; i < payload.size(); i += 6) {
+    if (LoadBe16(payload.data() + i) == std::to_underlying(Http2SettingId::kHeaderTableSize))
+      encoder_.SetMaxTableSize(LoadBe32(payload.data() + i + 2));
+  }
   peer_ = *updated;
   peer_settings_received_ = true;
   return WriteFrame(Http2FrameType::kSettings, std::to_underlying(Http2FrameFlags::kAck), 0, {});
@@ -240,7 +247,7 @@ inline Result<void> Http2Connection::OnWindow(std::uint32_t stream_id, std::span
   } else if (slot->Phase() == StreamPhase::kLocal || slot->Phase() == StreamPhase::kFree) {
     return PeerFail(ProtoErrorCode::kHttp2ProtocolError);
   } else if (slot->send_window > kHttp2MaxWindow - inc) {
-    return PeerFail(ProtoErrorCode::kHttp2FlowControlError);
+    return StreamFail(*slot, Http2ErrorCode::kFlowControlError);
   } else {
     slot->send_window += inc;
   }
@@ -277,8 +284,9 @@ inline Result<void> Http2Connection::OnData(const Http2FrameHeader& header, std:
   }
   auto* found = Find(header.stream_id);
   if (found == nullptr) {
+    if (EvictedReset(header.stream_id)) return NoteConnRecv(header.length);
     if ((PeerStream(header.stream_id) && header.stream_id <= last_peer_) || KnownClosed(header.stream_id)) {
-      return NoteConnRecv(header.length);
+      return PeerFail(ProtoErrorCode::kHttp2StreamClosed);
     }
     return PeerFail(ProtoErrorCode::kHttp2ProtocolError);
   }
@@ -300,18 +308,15 @@ inline Result<void> Http2Connection::OnData(const Http2FrameHeader& header, std:
     return length;
   }
   const auto framed = static_cast<std::int64_t>(header.length);
-  if (framed > conn_recv_ || framed > found->recv_window) {
-    return PeerFail(ProtoErrorCode::kHttp2FlowControlError);
-  }
-  conn_recv_ -= framed;
-  conn_unreplenished_ = uarch::saturating_add(conn_unreplenished_, header.length);
+  if (auto noted = NoteConnRecv(header.length); !noted) return noted;
+  if (framed > found->recv_window) return StreamFail(*found, Http2ErrorCode::kFlowControlError);
   found->recv_window -= framed;
   if (limits_.coalesce_message_body && found->body.size() + body->size() > limits_.max_coalesced_body_bytes) {
-    return PeerFail(ProtoErrorCode::kBufferOverflow);
+    return StreamFail(*found, Http2ErrorCode::kEnhanceYourCalm);
   }
   found->data_bytes += body->size();
   if (limits_.coalesce_message_body) {
-    found->body.insert(found->body.end(), body->begin(), body->end());
+    if (auto r = found->body.TryAppend(*body); !r) return r;
   }
   Http2Event event;
   event.stream_id = found->id;
@@ -319,7 +324,7 @@ inline Result<void> Http2Connection::OnData(const Http2FrameHeader& header, std:
   event.flow_control_bytes = header.length;
   event.end_stream = end_stream;
   if (limits_.coalesce_message_body) {
-    event.data.AssignCopy(*body);
+    if (auto r = event.data.TryAssignCopy(*body); !r) return r;
   } else {
     event.data.SetView(StageData(*body));
   }
@@ -362,7 +367,8 @@ inline Result<void> Http2Connection::HandleFrame(const Http2FrameHeader& header,
     case Http2FrameType::kContinuation:
       return BufferHeader(header.stream_id, payload, false, cont_end_, header.Has(Http2FrameFlags::kEndHeaders));
     case Http2FrameType::kRstStream: {
-      if (payload.size() != 4 || header.stream_id == 0) {
+      if (header.stream_id == 0) return PeerFail(ProtoErrorCode::kHttp2ProtocolError);
+      if (payload.size() != 4) {
         return PeerFail(ProtoErrorCode::kHttp2FrameSizeError);
       }
       ++reset_frames_;
@@ -375,9 +381,9 @@ inline Result<void> Http2Connection::HandleFrame(const Http2FrameHeader& header,
         }
         return PeerFail(ProtoErrorCode::kHttp2ProtocolError);
       }
-      if (++peer_rsts_ > kMaxRapidResetBurst) {
-        return PeerFailHttp2(Http2ErrorCode::kEnhanceYourCalm);
-      }
+      if (auto charged = ChargeReset(); !charged) return charged;
+      // Duplicate frames still count against the rapid reset budget.
+      if (slot->WasReset()) return {};
       auto event = Http2Event{};
       event.kind = Http2Event::Kind::kStreamReset;
       event.stream_id = header.stream_id;
@@ -391,7 +397,8 @@ inline Result<void> Http2Connection::HandleFrame(const Http2FrameHeader& header,
       }
       return OnSettings(payload, header.Has(Http2FrameFlags::kAck));
     case Http2FrameType::kPing: {
-      if (header.stream_id != 0 || payload.size() != 8) {
+      if (header.stream_id != 0) return PeerFail(ProtoErrorCode::kHttp2ProtocolError);
+      if (payload.size() != 8) {
         return PeerFail(ProtoErrorCode::kHttp2FrameSizeError);
       }
       if (!header.Has(Http2FrameFlags::kAck)) {
@@ -402,7 +409,8 @@ inline Result<void> Http2Connection::HandleFrame(const Http2FrameHeader& header,
       return PushEvent(std::move(event));
     }
     case Http2FrameType::kGoaway: {
-      if (header.stream_id != 0 || payload.size() < 8) {
+      if (header.stream_id != 0) return PeerFail(ProtoErrorCode::kHttp2ProtocolError);
+      if (payload.size() < 8) {
         return PeerFail(ProtoErrorCode::kHttp2FrameSizeError);
       }
       const auto last = ReadU32(payload) & kStreamIdLimit;
@@ -437,9 +445,11 @@ inline Result<void> Http2Connection::HandleFrame(const Http2FrameHeader& header,
     case Http2FrameType::kWindowUpdate:
       return OnWindow(header.stream_id, payload);
     case Http2FrameType::kPriority:
-      if (payload.size() != 5 || header.stream_id == 0) {
+      if (header.stream_id == 0) return PeerFail(ProtoErrorCode::kHttp2ProtocolError);
+      if (payload.size() != 5) {
         return PeerFail(ProtoErrorCode::kHttp2FrameSizeError);
       }
+      if ((ReadU32(payload) & kStreamIdLimit) == header.stream_id) return PeerFail(ProtoErrorCode::kHttp2ProtocolError);
       return {};
     case Http2FrameType::kPushPromise:
       return PeerFail(ProtoErrorCode::kHttp2ProtocolError);
@@ -478,8 +488,9 @@ inline Result<void> Http2Connection::DrainInput() noexcept {
       return {};
     }
     const auto payload = std::span<const std::uint8_t>(in_.data() + kHttp2FrameHeaderSize, header->length);
-    if (ev_count_ + FramesNeeded(*header, payload) > kEventCap || !DataFits(*header) ||
-        OutputFree() < ControlBytesNeeded(*header, payload)) {
+    auto control = ControlBytesNeeded(*header, payload);
+    if (!control) return std::unexpected(control.error());
+    if (ev_count_ + FramesNeeded(*header, payload) > kEventCap || !DataFits(*header) || OutputFree() < *control) {
       ingress_paused_ = true;
       return {};
     }

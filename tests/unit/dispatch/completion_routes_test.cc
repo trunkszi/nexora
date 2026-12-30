@@ -272,8 +272,6 @@ int TestQuarantineClosesOverflow() noexcept {
   const auto extra = uring::MakeToken(80, 0, nexora::kSocketSubsystemId, 1);
   quarantine.Park(9, overflow_fd, std::vector<std::uint8_t>(8, 2), {}, extra, std::nullopt, std::nullopt);
   if (quarantine.ActiveCount() != nexora::detail::SocketDmaQuarantine::kCapacity + 1) return 41;
-  quarantine.CloseAllFds();
-  if (quarantine.ActiveCount() != nexora::detail::SocketDmaQuarantine::kCapacity + 1) return 42;
   const auto kept = uring::MakeToken(0, 0, nexora::kSocketSubsystemId, 1);
   if (quarantine.TryRetire(kept, 0, -ECANCELED) || quarantine.TryRetire(extra, 0, -ECANCELED) ||
       !quarantine.TryRetire(kept, 9, -ECANCELED) ||
@@ -344,6 +342,72 @@ int TestOverflowKeepsSocketAccepts() noexcept {
   return 0;
 }
 
+// Quarantined tokens route by their own subsystem, not only the socket one.
+int TestQuarantineRoutesTokenSubsystem() noexcept {
+  constexpr std::uint8_t subsystem = 9;
+  nexora::CompletionRoutes<2> table{};
+  const auto token = uring::MakeToken(12, 0, subsystem, 1);
+  table.Quarantine().Park(9, -1, {}, {}, token, std::nullopt, std::nullopt);
+  if (!table.Accepts(subsystem) || table.Accepts(nexora::kSocketSubsystemId)) return 110;
+  const uring::Delivery delivery{
+      .key = {.token = token, .ring_instance = 9},
+      .completion = {.token = token, .result = -ECANCELED, .flags = 0},
+  };
+  if (!table.Dispatch(delivery) || table.Accepts(subsystem)) return 111;
+  return 0;
+}
+
+int TestChainOffersToClaimingRoutes() noexcept {
+  ClaimingSocket first{.token = uring::MakeToken(1, 0, nexora::kSocketSubsystemId, 1)};
+  BoolClaim second{.token = uring::MakeToken(2, 0, nexora::kSocketSubsystemId, 1)};
+  const auto second_route =
+      nexora::CompletionRoute::BindClaiming<nexora::kSocketSubsystemId, BoolClaim, &BoolClaim::OnDelivery>(&second);
+  auto chain = nexora::MakeCompletionRoutes(nexora::CompletionRoute::Bind(first), second_route);
+  if (!chain.Dispatch(MakeDelivery(nexora::kSocketSubsystemId, 2, 5)) || first.hits != 0 || second.hits != 1) return 120;
+  if (!chain.Dispatch(MakeDelivery(nexora::kSocketSubsystemId, 1, 6)) || first.hits != 1 || second.hits != 1) return 121;
+  const auto unowned = chain.Dispatch(MakeDelivery(nexora::kSocketSubsystemId, 3, 7));
+  if (unowned || unowned.error() != uring::UringErrorCode::kNoEntry) return 122;
+
+  // Ownership stays ambiguous while any overlapping route cannot decline.
+  MockSubsystemRoute owner{.subsystem_id = nexora::kSocketSubsystemId};
+  auto mixed = nexora::MakeCompletionRoutes(second_route, nexora::CompletionRoute::Bind(owner));
+  const auto ambiguous = mixed.Dispatch(MakeDelivery(nexora::kSocketSubsystemId, 2, 8));
+  if (ambiguous || ambiguous.error() != uring::UringErrorCode::kInvalid || second.hits != 1 || !owner.results.empty())
+    return 123;
+  return 0;
+}
+
+// Descriptors in every quarantine tier outlive the table until their last completion arrives.
+int TestDestroyedQuarantineKeepsFds() noexcept {
+  constexpr std::size_t slots = nexora::detail::SocketDmaQuarantine::kCapacity * 2 + 2;
+  constexpr std::uint64_t ring = 77;
+  std::array<int, slots> fds{};
+  const auto rx = [](std::size_t i) {
+    return uring::MakeToken(static_cast<std::uint32_t>(i), 0, nexora::kSocketSubsystemId, 1);
+  };
+  const auto tx = [](std::size_t i) {
+    return uring::MakeToken(static_cast<std::uint32_t>(i), 0, nexora::kSocketSubsystemId, 2);
+  };
+  {
+    nexora::detail::SocketDmaQuarantine quarantine{};
+    for (std::size_t i = 0; i < slots; ++i) {
+      fds[i] = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+      if (fds[i] < 0) return 130;
+      quarantine.Park(ring, fds[i], std::vector<std::uint8_t>(8, 1), std::vector<std::uint8_t>(8, 2), rx(i), tx(i),
+                      std::nullopt);
+    }
+  }
+  nexora::CompletionRoutes<1> routes{};
+  for (std::size_t i = 0; i < slots; ++i) {
+    if (::fcntl(fds[i], F_GETFD) == -1) return 131;
+    const uring::Delivery received{.key = {rx(i), ring}, .completion = {.token = rx(i), .result = -ECANCELED, .flags = 0}};
+    if (!routes.Dispatch(received) || ::fcntl(fds[i], F_GETFD) == -1) return 132;
+    const uring::Delivery sent{.key = {tx(i), ring}, .completion = {.token = tx(i), .result = -ECANCELED, .flags = 0}};
+    if (!routes.Dispatch(sent) || ::fcntl(fds[i], F_GETFD) != -1 || errno != EBADF) return 133;
+  }
+  return nexora::detail::SharedParkedRegistry().ActiveCount() == 0 ? 0 : 134;
+}
+
 bool RetireParkedOwner(void* owner, uring::UserDataToken, std::uint64_t, std::int32_t result) noexcept {
   *static_cast<int*>(owner) = result;
   return true;
@@ -395,5 +459,8 @@ int main() {
   if (const int rc = TestParkedRouteKeepsAccepts(); rc != 0) {
     return rc;
   }
+  if (const int rc = TestQuarantineRoutesTokenSubsystem(); rc != 0) return rc;
+  if (const int rc = TestChainOffersToClaimingRoutes(); rc != 0) return rc;
+  if (const int rc = TestDestroyedQuarantineKeepsFds(); rc != 0) return rc;
   return 0;
 }

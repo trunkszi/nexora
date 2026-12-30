@@ -461,6 +461,41 @@ int QuiesceClosesUntrackedFd() noexcept {
   return 0;
 }
 
+// The kernel releases a submitted close, so its descriptor number may already belong to someone else.
+int QuiesceSparesSubmittedClose() noexcept {
+  std::array<int, 2> fds{};
+  if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, fds.data()) != 0) return 101;
+  auto sock = nexora::IoUringSocket::FromRawFd(fds[0], nexora::SocketWord::OpenWord());
+  sock.RequestClose();
+  if (!sock.CloseStarted() || ::close(fds[0]) != 0) return 102;
+  const int reused = ::dup(fds[1]);
+  if (reused != fds[0]) return 103;
+  sock.Quiesce();
+  const bool alive = ::fcntl(reused, F_GETFD) != -1;
+  if (alive) Consume(::close(reused));
+  Consume(::close(fds[1]));
+  return alive ? 0 : 104;
+}
+
+// A tracked token means the kernel holds the buffers even when the operation count reached zero.
+int UnbindQuarantinesTrackedToken() noexcept {
+  auto proactor = uring::Proactor::Create(64);
+  if (!proactor) return 105;
+  std::array<int, 2> fds{};
+  if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, fds.data()) != 0) return 106;
+  nexora::CompletionRoutes<4> routes{};
+  auto sock = nexora::IoUringSocket::FromRawFd(fds[0], nexora::SocketWord::OpenWord());
+  if (!sock.BindProactor(*proactor, routes) || !sock.SubmitRecv(1)) return 107;
+  sock.CompleteOp();
+  sock.UnbindProactor();
+  if (routes.Quarantine().ActiveCount() != 1 || ::fcntl(fds[0], F_GETFD) == -1 || sock.RawFd() != -1) return 108;
+  if (::close(fds[1]) != 0) return 109;
+  for (int step = 0; step < 16 && proactor->InFlight() != 0; ++step)
+    Consume(proactor->WaitCompletions(1, std::chrono::milliseconds(100), routes));
+  if (routes.Quarantine().ActiveCount() != 0 || ::fcntl(fds[0], F_GETFD) != -1 || errno != EBADF) return 110;
+  return 0;
+}
+
 int OverflowRetireWithoutUaf() noexcept {
   // 1. Overflow all 64 slots + 2 extra leaked slots (annotated for LSan) and retire the 64 parked slots cleanly.
   nexora::CompletionRoutes<4> routes{};
@@ -555,6 +590,8 @@ int main() {
   if (const int rc = DropKeepsKernelWrite(); rc != 0) return rc;
   if (const int failed = RebindRejectsInFlight(); failed != 0) return failed;
   if (const int failed = QuiesceClosesUntrackedFd(); failed != 0) return failed;
+  if (const int failed = QuiesceSparesSubmittedClose(); failed != 0) return failed;
+  if (const int failed = UnbindQuarantinesTrackedToken(); failed != 0) return failed;
   if (const int rc = OverflowRetireWithoutUaf(); rc != 0) return rc;
   if (const int rc = ConnectAcceptLoopback(); rc != 0) return rc;
   return 0;

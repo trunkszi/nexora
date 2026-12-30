@@ -32,13 +32,13 @@ class TlsClientConfig {
   [[nodiscard]] static Result<TlsClientConfig> CreateDefault() noexcept;
   /// Skips X.509 trust and hostname checks. Handshake signatures still run.
   [[nodiscard]] static Result<TlsClientConfig> CreateInsecureForTest() noexcept;
-  /// Adds every certificate in `pem` as a trust anchor.
+  /// Replaces all system or previously configured roots with this PEM bundle. Errors preserve the old store.
   [[nodiscard]] Result<void> SetCaCertPem(std::string_view pem) noexcept;
   /// Installs a PEM certificate chain and matching private key for client auth.
   [[nodiscard]] Result<void> SetClientIdentityPem(std::string_view cert_pem, std::string_view key_pem) noexcept;
   /// Replaces the client ALPN offer list. `kNone` entries are rejected.
   [[nodiscard]] Result<void> SetAlpn(std::span<const AlpnProtocol> protos) noexcept;
-  /// Reads one PEM trust bundle from `path` and installs it as `SetCaCertPem`.
+  /// Replaces the trust store with the PEM bundle at `path`, just like `SetCaCertPem`.
   [[nodiscard]] Result<void> SetCaCertFile(std::string_view path) noexcept;
   /// Reads a PEM certificate chain and a PEM private key from the two paths.
   [[nodiscard]] Result<void> SetClientIdentityFiles(std::string_view cert_path, std::string_view key_path) noexcept;
@@ -128,7 +128,7 @@ inline Result<TlsClientConfig> TlsClientConfig::CreateInsecureForTest() noexcept
 
 inline Result<void> TlsClientConfig::SetCaCertPem(std::string_view pem) noexcept {
   if (ctx_ == nullptr) return std::unexpected(Error::FromRuntime(RuntimeErrorCode::kInvalidState));
-  return detail::AddPemTrust(ctx_, pem);
+  return detail::ReplacePemTrust(ctx_, pem);
 }
 
 inline Result<void> TlsClientConfig::SetClientIdentityPem(std::string_view cert_pem, std::string_view key_pem) noexcept {
@@ -157,7 +157,7 @@ inline Result<TlsServerConfig> TlsServerConfig::FromPemWithClientAuth(std::strin
   auto ctx = detail::MakeCtx(detail::VerifyMode::kPeerRequired);
   if (!ctx) return std::unexpected(ctx.error());
   TlsServerConfig config(*ctx);
-  if (auto trust = detail::AddPemTrust(config.ctx_, client_ca_pem); !trust) return std::unexpected(trust.error());
+  if (auto trust = detail::ReplacePemTrust(config.ctx_, client_ca_pem); !trust) return std::unexpected(trust.error());
   if (auto identity = detail::UsePemIdentity(config.ctx_, cert_pem, key_pem); !identity) {
     return std::unexpected(identity.error());
   }

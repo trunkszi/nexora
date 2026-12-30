@@ -61,6 +61,53 @@ void TestRoundTrip() {
   }
 }
 
+void TestRequestHeaderBudget(nexora::Version version, std::size_t fields, bool explicit_length, bool fits) {
+  auto req = nexora::Request::Get("http://localhost/");
+  Check(req.has_value(), "build header budget request");
+  if (!req) return;
+  req->version = version;
+  if (version == nexora::Version::kHttp11) Check(req->headers.Add("Host", "localhost").has_value(), "add host");
+  if (explicit_length) Check(req->headers.Add("Content-Length", "0").has_value(), "add request length");
+  for (auto i = req->headers.Size(); i < fields; ++i) Check(req->headers.Add("x", "v").has_value(), "add request field");
+
+  nexora::Http1ClientCodec<> client;
+  auto wire = client.EncodeRequest(*req);
+  if (!fits) {
+    Check(!wire && Proto(wire.error(), nexora::ProtoErrorCode::kHttp1MessageTooLarge) && !client.EncodeClosed(),
+          version == nexora::Version::kHttp10 ? "reject 63 fields plus host and length" : "reject 64 fields plus length");
+    return;
+  }
+  Check(wire.has_value(), "encode full request");
+  if (!wire) return;
+  nexora::Http1ServerCodec<> peer;
+  auto decoded = peer.DecodeRequest(wire->ReadableSpan());
+  Check(decoded && *decoded && (*decoded)->consumed == wire->Size() && (*decoded)->message.headers.Size() == 64 &&
+            (*decoded)->message.headers.Get("host") == "localhost" && (*decoded)->message.headers.Get("content-length") == "0",
+        "round trip 64 request fields");
+}
+
+void TestResponseHeaderBudget(nexora::StatusCode status, std::size_t fields, bool explicit_length, bool fits) {
+  nexora::Response resp(status);
+  if (explicit_length) Check(resp.headers.Add("Content-Length", "0").has_value(), "add response length");
+  for (auto i = resp.headers.Size(); i < fields; ++i) Check(resp.headers.Add("x", "v").has_value(), "add response field");
+
+  nexora::Http1ServerCodec<> server;
+  auto wire = server.EncodeResponse(resp);
+  if (!fits) {
+    Check(!wire && Proto(wire.error(), nexora::ProtoErrorCode::kHttp1MessageTooLarge) && !server.EncodeClosed(),
+          "reject 64 response fields plus length");
+    return;
+  }
+  Check(wire.has_value(), "encode full response");
+  if (!wire) return;
+  nexora::Http1ClientCodec<> peer;
+  auto decoded = peer.DecodeResponse(wire->ReadableSpan(), nexora::Method::kGet);
+  Check(decoded && *decoded && (*decoded)->consumed == wire->Size() && (*decoded)->message.status == status &&
+            (*decoded)->message.headers.Size() == 64 &&
+            (*decoded)->message.headers.Get("content-length").has_value() == (status.AsU16() == 200),
+        "round trip 64 response fields");
+}
+
 void TestChunkedAndClose() {
   auto built = nexora::Request::Get("http://example.com/");
   Check(built.has_value(), "get");
@@ -343,8 +390,71 @@ void TestPipelinedClose() {
   Check(wire_b.has_value(), "encode response b");
 }
 
+void CheckFramingBoundaries() {
+  {
+    auto req = nexora::Request::Build(nexora::Method::kConnect, "http://x/");
+    nexora::Http1ClientCodec<> client;
+    nexora::Http1ServerCodec<> server;
+    auto sent = client.EncodeRequest(*req);
+    Check(sent && sent->AsStringView().contains("host: x:80") && server.DecodeRequest(sent->ReadableSpan()).has_value(),
+          "default tunnel port");
+    auto wire = server.EncodeResponse(nexora::Response::Ok(), nexora::Method::kConnect);
+    Check(wire && server.EncodeClosed() && !wire->AsStringView().contains("content-length"), "tunnel handoff");
+  }
+  for (auto target : {"GET http://x/a", "CONNECT x:443"}) {
+    nexora::Http1ServerCodec<> server;
+    nexora::BytesMut<256> buf;
+    Check(buf.AppendString(target).has_value() && buf.AppendString(" HTTP/1.1\r\nHost: y\r\n\r\n").has_value(), "target");
+    Check(!server.DecodeRequest(buf.ReadableSpan()), "authority mismatch");
+  }
+  for (auto line :
+       {"GET / HTTP/1.1\r\n", "POST / HTTP/1.1\r\nConnection: upgrade\r\n", "GET / HTTP/1.0\r\nConnection: upgrade\r\n"}) {
+    nexora::Http1ServerCodec<> server;
+    nexora::BytesMut<256> buf;
+    Check(buf.AppendString(line).has_value() && buf.AppendString("Host: x\r\nUpgrade: websocket\r\n\r\n").has_value(),
+          "headers");
+    auto decoded = server.DecodeRequest(buf.ReadableSpan());
+    Check(decoded && *decoded && (**decoded).keep_alive != nexora::Http1KeepAlive::kUpgrade, "ordinary route");
+  }
+  {
+    nexora::Http1ServerCodec<> server;
+    nexora::Response resp;
+    Check(
+        resp.headers.Add("Content-Length", "42").has_value() && server.EncodeResponse(resp, nexora::Method::kHead).has_value(),
+        "head metadata");
+    resp.headers.Clear();
+    auto req = nexora::Request::Post("http://x/", "ok");
+    nexora::Http1ClientCodec<> client;
+    for (auto* h : {&req->headers, &resp.headers}) Check(h->Add("Transfer-Encoding", "chunked").has_value(), "chunked");
+    for (auto* h : {&req->trailers, &resp.trailers}) Check(h->Add("x-end", "ok").has_value(), "trailers");
+    auto a = client.EncodeRequest(*req);
+    auto b = server.EncodeResponse(resp);
+    Check(a && b && a->AsStringView().ends_with("0\r\nx-end: ok\r\n\r\n") &&
+              b->AsStringView().ends_with("0\r\nx-end: ok\r\n\r\n"),
+          "trailer wire");
+    Check(resp.trailers.Add("Authorization", "x").has_value() && !server.EncodeResponse(resp), "forbidden trailer");
+  }
+  {
+    nexora::Http1ClientCodec<64, 128> client;
+    nexora::BytesMut<512> wire;
+    Check(wire.AppendString("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n").has_value(), "head");
+    for (int i = 0; i < 48; ++i) Check(wire.AppendString("1\r\nz\r\n").has_value(), "chunk");
+    Check(wire.AppendString("0\r\n\r\n").has_value(), "end");
+    auto r = client.DecodeResponse(wire.ReadableSpan(), nexora::Method::kGet);
+    Check(r && *r && (**r).message.body.Size() == 48, "chunk overhead");
+  }
+}
 int main() {
+  CheckFramingBoundaries();
   TestRoundTrip();
+  TestRequestHeaderBudget(nexora::Version::kHttp10, 63, false, false);
+  TestRequestHeaderBudget(nexora::Version::kHttp11, 64, false, false);
+  TestRequestHeaderBudget(nexora::Version::kHttp10, 62, false, true);
+  TestRequestHeaderBudget(nexora::Version::kHttp11, 64, true, true);
+  TestResponseHeaderBudget(200, 64, false, false);
+  TestResponseHeaderBudget(200, 63, false, true);
+  TestResponseHeaderBudget(200, 64, true, true);
+  TestResponseHeaderBudget(204, 64, false, true);
   TestChunkedAndClose();
   Test204();
   TestIncompleteAndLimit();

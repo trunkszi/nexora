@@ -568,14 +568,148 @@ int TestRegisterRejectsInvalidTransition() noexcept {
   if (!pool.RegisterConnection(h1_origin, nexora::PooledConnection{.connection_id = 3, .version = nexora::Version::kHttp11})) {
     return 97;
   }
-  if (pool.RegisterConnection(h1_origin, nexora::PooledConnection{.connection_id = 4, .version = nexora::Version::kHttp2})) {
+  // Renegotiating the protocol moves a ready origin directly; the state follows the connections that remain.
+  if (!pool.RegisterConnection(h1_origin, nexora::PooledConnection{.connection_id = 4, .version = nexora::Version::kHttp2})) {
     return 98;
   }
   const auto* h1_entry = pool.Entry(h1_origin);
-  if (h1_entry == nullptr || h1_entry->state != nexora::OriginState::kReadyHttp1 || h1_entry->connections.size() != 1) {
+  if (h1_entry == nullptr || h1_entry->state != nexora::OriginState::kReadyHttp2 || h1_entry->connections.size() != 2) {
     return 99;
   }
-  return 0;
+  pool.RemoveConnection(4);
+  if (h1_entry->state != nexora::OriginState::kReadyHttp1 || pool.AcquireHttp1(h1_origin) != 3) return 100;
+  if (!pool.TransitionOrigin(h1_origin, nexora::OriginState::kReadyHttp2) ||
+      !pool.TransitionOrigin(h1_origin, nexora::OriginState::kReadyHttp1))
+    return 101;
+  pool.RemoveConnection(3);
+  return h1_entry->state == nexora::OriginState::kIdle ? 0 : 102;
+}
+
+int TestAcquireEnforcesExpiry() noexcept {
+  constexpr nexora::PoolConfig config{
+      .max_connections_per_origin = 2, .idle_timeout_ns = 1'000ULL, .max_lifetime_ns = 10'000ULL};
+  const auto a = nexora::OriginKey::Create(nexora::Scheme::kHttps, "a.example", 443);
+  const auto b = nexora::OriginKey::Create(nexora::Scheme::kHttps, "b.example", 443);
+  nexora::OriginPool<2> pool{config};
+  const auto first = pool.Acquire(a, nexora::Version::kHttp11, 100);
+  if (!first || !pool.Release(*first, 200)) return 110;
+  const auto reused = pool.Acquire(a, nexora::Version::kHttp11, 1'199);
+  if (!reused || reused->generation != first->generation || !pool.Release(*reused, 1'200)) return 111;
+  const auto idle_expired = pool.Acquire(a, nexora::Version::kHttp11, 2'200);
+  if (!idle_expired || idle_expired->generation == first->generation || pool.Release(*reused, 2'201)) return 112;
+  if (!pool.Release(*idle_expired, 2'201)) return 113;
+
+  // A stream may finish on a connection past its lifetime, but new streams go elsewhere.
+  nexora::OriginPool<2> h2_pool{config};
+  const auto old_stream = h2_pool.Acquire(a, nexora::Version::kHttp2, 100);
+  const auto new_stream = h2_pool.Acquire(a, nexora::Version::kHttp2, 10'100);
+  if (!old_stream || !new_stream || new_stream->slot == old_stream->slot || !h2_pool.Release(*old_stream, 10'200)) return 114;
+
+  // Another origin's expired slot is free capacity.
+  nexora::OriginPool<1> single{config};
+  const auto held = single.Acquire(a, nexora::Version::kHttp11, 100);
+  if (!held || !single.Release(*held, 200) || single.Acquire(b, nexora::Version::kHttp11, 300)) return 115;
+  if (!single.Acquire(b, nexora::Version::kHttp11, 1'200)) return 116;
+
+  // The same holds when the slots run out before the origin table does.
+  nexora::OriginPool<2> pair{config};
+  const auto left = pair.Acquire(a, nexora::Version::kHttp11, 100);
+  const auto right = pair.Acquire(a, nexora::Version::kHttp11, 100);
+  if (!left || !right || !pair.Release(*left, 200) || !pair.Release(*right, 200)) return 117;
+  if (pair.Acquire(b, nexora::Version::kHttp11, 300)) return 118;
+  return pair.Acquire(b, nexora::Version::kHttp11, 1'200) ? 0 : 119;
+}
+
+// A stream is counted on the same connection from start to end, whatever happens to other slots or connections.
+int TestStreamCountsFollowConnection() noexcept {
+  constexpr nexora::PoolConfig config{.idle_timeout_ns = 1'000ULL, .max_lifetime_ns = 100'000ULL};
+  const auto origin = nexora::OriginKey::Create(nexora::Scheme::kHttps, "streams.example", 443);
+  const auto t0 = std::chrono::steady_clock::now();
+  const auto streams = [&origin](const auto& pool, std::size_t index) {
+    return pool.Entry(origin)->connections[index].active_streams;
+  };
+  nexora::OriginPool<4> pool{config};
+  if (!pool.RegisterConnection(origin, MakeConn(1, nexora::Version::kHttp2, t0, 1)) ||
+      !pool.RegisterConnection(origin, MakeConn(2, nexora::Version::kHttp2, t0, 2)))
+    return 140;
+  const auto first = pool.Acquire(origin, nexora::Version::kHttp2, 100);
+  const auto second = pool.Acquire(origin, nexora::Version::kHttp2, 100);
+  if (!first || !second || streams(pool, 0) != 1 || streams(pool, 1) != 1 || !pool.Release(*first, 200)) return 141;
+  // The first slot has expired; the second still carries its stream and takes another one.
+  const auto third = pool.Acquire(origin, nexora::Version::kHttp2, 2'000);
+  if (!third || third->slot != second->slot || streams(pool, 0) != 0 || streams(pool, 1) != 2) return 142;
+  // The next slot takes the connection that no slot carries.
+  const auto fourth = pool.Acquire(origin, nexora::Version::kHttp2, 2'000);
+  if (!fourth || streams(pool, 0) != 1 || streams(pool, 1) != 2) return 143;
+  if (!pool.Release(*third, 2'100) || !pool.Release(*second, 2'100) || !pool.Release(*fourth, 2'100)) return 144;
+  if (streams(pool, 0) != 0 || streams(pool, 1) != 0) return 145;
+  if (pool.Expired(t0 + std::chrono::hours(1)) != std::vector<std::uint64_t>{1, 2}) return 146;
+
+  // Release retires the slot above max_idle_per_origin; the streams of the other slot stay where they are.
+  nexora::OriginPool<4> capped{nexora::PoolConfig{.max_idle_per_origin = 0}};
+  if (!capped.RegisterConnection(origin, MakeConn(1, nexora::Version::kHttp2, t0, 1)) ||
+      !capped.RegisterConnection(origin, MakeConn(2, nexora::Version::kHttp2, t0, 1)))
+    return 147;
+  const auto left = capped.Acquire(origin, nexora::Version::kHttp2, 100);
+  const auto right = capped.Acquire(origin, nexora::Version::kHttp2, 100);
+  if (!left || !right || !capped.Release(*left, 200) || !capped.Release(*right, 200)) return 148;
+  if (streams(capped, 0) != 0 || streams(capped, 1) != 0) return 149;
+
+  // A stream of a removed connection does not count against a new connection with the same ID.
+  const auto orphan = capped.Acquire(origin, nexora::Version::kHttp2, 300);
+  if (!orphan || streams(capped, 0) != 1) return 150;
+  capped.RemoveConnection(1);
+  capped.RemoveConnection(2);
+  if (!capped.RegisterConnection(origin, MakeConn(1, nexora::Version::kHttp2, t0, 1)) ||
+      capped.AcquireHttp2Stream(origin, t0) != 1 || !capped.Release(*orphan, 400))
+    return 151;
+  return streams(capped, 0) == 1 ? 0 : 152;
+}
+
+int TestIdleLimitPerOrigin() noexcept {
+  nexora::OriginPool<8> pool{nexora::PoolConfig{.max_connections_per_origin = 4, .max_idle_per_origin = 1}};
+  const auto origin = nexora::OriginKey::Create(nexora::Scheme::kHttp, "idle.example", 80);
+  std::array<nexora::PoolSlotToken, 3> tokens{};
+  for (auto& token : tokens) {
+    const auto acquired = pool.Acquire(origin, nexora::Version::kHttp11, 100);
+    if (!acquired) return 120;
+    token = *acquired;
+  }
+  for (const auto& token : tokens) {
+    if (!pool.Release(token, 200)) return 121;
+  }
+  if (pool.EvictExpired(UINT64_MAX) != 1) return 122;
+
+  const auto t0 = std::chrono::steady_clock::now();
+  for (std::uint64_t id = 1; id <= 3; ++id) {
+    const auto used = t0 + std::chrono::milliseconds(id == 1 ? 30 : id);
+    if (!pool.RegisterConnection(origin, MakeConn(id, nexora::Version::kHttp11, used))) return 123;
+  }
+  const auto now = t0 + std::chrono::milliseconds(40);
+  if (pool.Expired(now) != std::vector<std::uint64_t>{2, 3}) return 124;
+  pool.MarkBusy(origin, 1, now);
+  return pool.Expired(now) == std::vector<std::uint64_t>{2} ? 0 : 125;
+}
+
+// An origin whose slots are in use keeps its endpoint health when the origin table fills up.
+int TestSlotsPinOriginMetadata() noexcept {
+  nexora::OriginPool<> pool{};
+  const std::array<cares::Endpoint, 2> endpoints{
+      cares::Endpoint{cares::IpAddress::FromV4({10, 3, 0, 1}), 443},
+      cares::Endpoint{cares::IpAddress::FromV4({10, 3, 0, 2}), 443},
+  };
+  const auto active = nexora::OriginKey::Create(nexora::Scheme::kHttps, "active.example", 443);
+  if (!pool.SetResolvedEndpoints(active, endpoints)) return 130;
+  pool.MarkEndpointFailure(active, endpoints[0], 100);
+  const auto token = pool.Acquire(active, nexora::Version::kHttp11, 100);
+  if (!token) return 131;
+  for (int index = 0; index < 40; ++index) {
+    const auto other = nexora::OriginKey::Create(nexora::Scheme::kHttps, "other-" + std::to_string(index) + ".example", 443);
+    if (!pool.SetResolvedEndpoints(other, endpoints)) return 132;
+  }
+  const auto* entry = pool.Entry(active);
+  if (entry == nullptr || entry->failover.FailureCount(0) != 1) return 133;
+  return pool.Release(*token, 200) ? 0 : 134;
 }
 
 }  // namespace
@@ -590,5 +724,9 @@ int main() {
   if (const int rc = TestH2LeaseOverBitmap(); rc != 0) return rc;
   if (const int rc = TestTokenSaturationNeverWraps(); rc != 0) return rc;
   if (const int rc = TestRegisterRejectsInvalidTransition(); rc != 0) return rc;
+  if (const int rc = TestAcquireEnforcesExpiry(); rc != 0) return rc;
+  if (const int rc = TestStreamCountsFollowConnection(); rc != 0) return rc;
+  if (const int rc = TestIdleLimitPerOrigin(); rc != 0) return rc;
+  if (const int rc = TestSlotsPinOriginMetadata(); rc != 0) return rc;
   return 0;
 }

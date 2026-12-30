@@ -6,8 +6,11 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <new>
+#include <nexora/dispatch/parked_registry.hpp>
 #include <optional>
 #include <span>
 #include <uring/uring.hpp>
@@ -48,6 +51,23 @@ struct ParkedSocketDma {
   std::optional<uring::UserDataToken> connect_token{};
 };
 
+// A quarantined descriptor that outlives its table: closed, with its buffers, by the last late completion.
+struct OrphanedSocketDma {
+  int fd{-1};
+  std::uint32_t pending{0};
+  std::vector<std::uint8_t> rx_buffer{};
+  std::vector<std::uint8_t> tx_buffer{};
+  std::array<OrphanedOperation, 3> operations{};
+
+  static bool Retire(void* owner, uring::UserDataToken, std::uint64_t, std::int32_t) noexcept {
+    auto* self = static_cast<OrphanedSocketDma*>(owner);
+    if (--self->pending != 0) return true;
+    static_cast<void>(::close(self->fd));
+    delete self;
+    return true;
+  }
+};
+
 class SocketDmaQuarantine {
  public:
   static constexpr std::size_t kCapacity = 64;
@@ -61,10 +81,14 @@ class SocketDmaQuarantine {
     std::optional<uring::UserDataToken> tx_token{};
     std::optional<uring::UserDataToken> connect_token{};
   };
+  struct EmergencyFd {
+    OverflowFd entry{};
+    EmergencyFd* next{nullptr};
+  };
 
   std::array<ParkedSocketDma, kCapacity> slots_{};
   std::array<OverflowFd, kCapacity> overflow_{};
-  std::vector<OverflowFd> emergency_overflow_{};
+  EmergencyFd* emergency_overflow_{nullptr};
   std::size_t active_count_{0};
   std::size_t overflow_count_{0};
   std::size_t emergency_count_{0};
@@ -81,23 +105,23 @@ class SocketDmaQuarantine {
   SocketDmaQuarantine(SocketDmaQuarantine&&) = delete ("DMA quarantine owns pinned buffer addresses");
   SocketDmaQuarantine& operator=(SocketDmaQuarantine&&) = delete ("DMA quarantine owns pinned buffer addresses");
 
+  // Every active entry still has an unretired operation, so its descriptor may not be closed here.
   ~SocketDmaQuarantine() noexcept {
     for (auto& slot : slots_) {
-      LeakDmaBuffer(std::move(slot.rx_buffer));
-      LeakDmaBuffer(std::move(slot.tx_buffer));
-    }
-    CloseAllFds();
-  }
-
-  void CloseAllFds() noexcept {
-    for (auto& slot : slots_) {
-      if (slot.fd >= 0) static_cast<void>(::close(std::exchange(slot.fd, -1)));
+      if (slot.active && slot.fd >= 0) {
+        Orphan(slot, std::move(slot.rx_buffer), std::move(slot.tx_buffer));
+      } else {
+        LeakDmaBuffer(std::move(slot.rx_buffer));
+        LeakDmaBuffer(std::move(slot.tx_buffer));
+      }
     }
     for (auto& extra : overflow_) {
-      if (extra.fd >= 0) static_cast<void>(::close(std::exchange(extra.fd, -1)));
+      if (extra.active && extra.fd >= 0) Orphan(extra, {}, {});
     }
-    for (auto& extra : emergency_overflow_) {
-      if (extra.fd >= 0) static_cast<void>(::close(std::exchange(extra.fd, -1)));
+    while (emergency_overflow_ != nullptr) {
+      const std::unique_ptr<EmergencyFd> node(emergency_overflow_);
+      emergency_overflow_ = node->next;
+      if (node->entry.fd >= 0) Orphan(node->entry, {}, {});
     }
   }
 
@@ -128,6 +152,20 @@ class SocketDmaQuarantine {
 
   [[nodiscard]] constexpr std::size_t ActiveCount() const noexcept {
     return active_count_ + overflow_count_ + emergency_count_;
+  }
+  [[nodiscard]] bool HasSubsystem(std::uint8_t subsystem_id) const noexcept {
+    if (ActiveCount() == 0) [[likely]]
+      return false;
+    const auto uses = [subsystem_id](const auto& entry) noexcept {
+      return (entry.rx_token && uring::Subsystem(*entry.rx_token) == subsystem_id) ||
+             (entry.tx_token && uring::Subsystem(*entry.tx_token) == subsystem_id) ||
+             (entry.connect_token && uring::Subsystem(*entry.connect_token) == subsystem_id);
+    };
+    if (std::ranges::any_of(slots_, uses) || std::ranges::any_of(overflow_, uses)) return true;
+    for (const auto* node = emergency_overflow_; node != nullptr; node = node->next) {
+      if (uses(node->entry)) return true;
+    }
+    return false;
   }
   [[nodiscard]] constexpr std::size_t OverflowBufferLeakCount() const noexcept { return overflow_buffer_leak_count_; }
   [[nodiscard]] constexpr std::int32_t LastRetiredResult() const noexcept { return last_retired_result_; }
@@ -186,13 +224,37 @@ class SocketDmaQuarantine {
     if (RetireOverflowSpan(overflow_, overflow_count_, token, ring_instance, result)) {
       return true;
     }
-    if (emergency_count_ != 0) {
-      return RetireOverflowSpan(emergency_overflow_, emergency_count_, token, ring_instance, result);
+    for (EmergencyFd** link = &emergency_overflow_; *link != nullptr; link = &(*link)->next) {
+      EmergencyFd* const node = *link;
+      if (!RetireOverflowSpan(std::span(&node->entry, 1), emergency_count_, token, ring_instance, result)) continue;
+      if (!node->entry.active) {
+        *link = node->next;
+        delete node;
+      }
+      return true;
     }
     return false;
   }
 
  private:
+  template <typename Entry>
+  static void Orphan(const Entry& entry, std::vector<std::uint8_t>&& rx, std::vector<std::uint8_t>&& tx) noexcept {
+    auto* orphan = new (std::nothrow) OrphanedSocketDma{.fd = entry.fd};
+    // Without a record the late completion could never close the descriptor.
+    if (orphan == nullptr) [[unlikely]]
+      std::abort();
+    orphan->rx_buffer = std::move(rx);
+    orphan->tx_buffer = std::move(tx);
+    for (const auto& token : {entry.rx_token, entry.tx_token, entry.connect_token}) {
+      if (!token) continue;
+      auto& operation = orphan->operations[orphan->pending++];
+      operation = OrphanedOperation{.token = *token,
+                                    .ring_instance = entry.ring_instance,
+                                    .ref = {.owner = orphan, .retire = &OrphanedSocketDma::Retire}};
+    }
+    for (auto& operation : std::span(orphan->operations).first(orphan->pending)) SharedParkedRegistry().Adopt(operation);
+  }
+
   [[nodiscard]] bool RetireOverflowSpan(std::span<OverflowFd> entries, std::size_t& count, uring::UserDataToken token,
                                         std::uint64_t ring_instance, std::int32_t result) noexcept {
     for (auto& extra : entries) {
@@ -233,13 +295,12 @@ class SocketDmaQuarantine {
   void RememberEmergencyOverflow(std::uint64_t ring_instance, int fd, std::optional<uring::UserDataToken> rx_tok,
                                  std::optional<uring::UserDataToken> tx_tok,
                                  std::optional<uring::UserDataToken> conn_tok) noexcept {
-    for (auto& extra : emergency_overflow_) {
-      if (extra.active) continue;
-      extra = OverflowFd{true, fd, ring_instance, rx_tok, tx_tok, conn_tok};
-      ++emergency_count_;
-      return;
-    }
-    emergency_overflow_.push_back(OverflowFd{true, fd, ring_instance, rx_tok, tx_tok, conn_tok});
+    auto* node = new (std::nothrow)
+        EmergencyFd{.entry = OverflowFd{true, fd, ring_instance, rx_tok, tx_tok, conn_tok}, .next = emergency_overflow_};
+    // Dropping the record would leak the descriptor and misroute its completion.
+    if (node == nullptr) [[unlikely]]
+      std::abort();
+    emergency_overflow_ = node;
     ++emergency_count_;
   }
 };

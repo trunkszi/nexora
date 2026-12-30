@@ -8,11 +8,11 @@
 #include <cstring>
 #include <initializer_list>
 #include <limits>
+#include <nexora/bytes/detail/fallible_storage.hpp>
 #include <nexora/bytes/scan.hpp>
 #include <nexora/error/runtime_error.hpp>
 #include <optional>
 #include <span>
-#include <string>
 #include <string_view>
 #include <uarch/primitives.hpp>
 #include <utility>
@@ -26,6 +26,13 @@ class HeaderText {
  public:
   constexpr HeaderText() noexcept = default;
 
+  static constexpr Result<HeaderText> TryFrom(std::string_view sv) noexcept {
+    HeaderText out;
+    if (auto r = out.TryAssign(sv); !r) return std::unexpected(r.error());
+    return out;
+  }
+  constexpr Result<HeaderText> TryClone() const noexcept { return TryFrom(View()); }
+  // Copy construction and assignment abort on overflow storage OOM. Fallible callers must use TryClone().
   constexpr HeaderText(const HeaderText& other) noexcept : len_(other.len_) { CopyFrom(other); }
 
   constexpr HeaderText& operator=(const HeaderText& other) noexcept {
@@ -50,19 +57,19 @@ class HeaderText {
     if (sv.size() > MaxCap) {
       return std::unexpected(Error::FromProto(ProtoErrorCode::kBufferOverflow));
     }
-    len_ = static_cast<std::uint16_t>(sv.size());
+
     if (sv.size() <= InlineCap) {
-      overflow_.clear();
+      overflow_.Clear();
       if consteval {
         for (std::size_t i = 0uz; i < sv.size(); ++i) {
           inline_[i] = sv[i];
         }
       } else {
-        if (!sv.empty()) std::memcpy(inline_.data(), sv.data(), sv.size());
+        if (!sv.empty()) std::memmove(inline_.data(), sv.data(), sv.size());
       }
-      return {};
-    }
-    overflow_.assign(sv.data(), sv.size());
+    } else if (auto r = overflow_.TryAssign(sv); !r)
+      return r;
+    len_ = static_cast<std::uint16_t>(sv.size());
     return {};
   }
 
@@ -92,7 +99,7 @@ class HeaderText {
 
   constexpr void Clear() noexcept {
     len_ = 0;
-    overflow_.clear();
+    overflow_.Clear();
   }
 
   [[nodiscard]] friend constexpr bool operator==(const HeaderText& a, const HeaderText& b) noexcept {
@@ -114,7 +121,7 @@ class HeaderText {
  private:
   constexpr void CopyFrom(const HeaderText& other) noexcept {
     if (len_ <= InlineCap) {
-      overflow_.clear();
+      overflow_.Clear();
       if consteval {
         for (std::size_t i = 0uz; i < len_; ++i) {
           inline_[i] = other.inline_[i];
@@ -129,7 +136,7 @@ class HeaderText {
 
   constexpr void MoveFrom(HeaderText&& other) noexcept {
     if (len_ <= InlineCap) {
-      overflow_.clear();
+      overflow_.Clear();
       if consteval {
         for (std::size_t i = 0uz; i < len_; ++i) {
           inline_[i] = other.inline_[i];
@@ -145,7 +152,7 @@ class HeaderText {
   }
 
   std::array<char, InlineCap> inline_{};
-  std::string overflow_{};
+  detail::FallibleBuffer<char> overflow_{};
   std::uint16_t len_{0};
 };
 
@@ -233,6 +240,13 @@ class Headers {
   static_assert(MaxFields > 0, "Headers MaxFields must be greater than zero");
 
  public:
+  [[nodiscard]] constexpr Result<Headers> TryClone() const noexcept {
+    Headers out;
+    for (const auto& f : fields_)
+      if (auto r = out.Add(f.name.View(), f.value.View()); !r) return std::unexpected(r.error());
+    return out;
+  }
+
   constexpr Headers() noexcept = default;
 
   [[nodiscard]] static constexpr std::size_t Capacity() noexcept { return MaxFields; }
@@ -248,9 +262,8 @@ class Headers {
       return std::unexpected(Error::FromProto(ProtoErrorCode::kBufferOverflow));
     }
     HeaderField field{};
-    if (!field.name.TryAssignLower(name) || !field.value.TryAssign(value)) {
-      return std::unexpected(Error::FromProto(ProtoErrorCode::kBufferOverflow));
-    }
+    if (auto r = field.name.TryAssignLower(name); !r) return r;
+    if (auto r = field.value.TryAssign(value); !r) return r;
     byte_size_ += field.name.size() + field.value.size();
     fields_.push_back(std::move(field));
     return {};
@@ -269,9 +282,8 @@ class Headers {
     }
     HeaderNameText lower_name{};
     HeaderValueText val_text{};
-    if (!lower_name.TryAssignLower(name) || !val_text.TryAssign(value)) {
-      return std::unexpected(Error::FromProto(ProtoErrorCode::kBufferOverflow));
-    }
+    if (auto r = lower_name.TryAssignLower(name); !r) return r;
+    if (auto r = val_text.TryAssign(value); !r) return r;
     std::optional<std::size_t> first_match;
     std::size_t write_idx = 0uz;
     for (std::size_t read_idx = 0uz; read_idx < fields_.size(); ++read_idx) {
@@ -377,23 +389,11 @@ class Headers {
         continue;
       }
       const std::string_view raw = field.value.View();
-      std::size_t start = 0uz;
-      while (true) {
-        const auto comma = raw.find(',', start);
-        const std::string_view part = (comma == std::string_view::npos) ? raw.substr(start) : raw.substr(start, comma - start);
-        auto parsed = detail::ParseContentLengthPart(part);
-        if (!parsed.has_value()) {
-          return std::unexpected(parsed.error());
-        }
-        if (resolved.has_value() && *resolved != *parsed) {
-          return std::unexpected(Error::FromProto(ProtoErrorCode::kHttp1ConflictingFraming));
-        }
-        resolved = *parsed;
-        if (comma == std::string_view::npos) {
-          break;
-        }
-        start = comma + 1uz;
-      }
+      if (raw.contains(',')) return std::unexpected(Error::FromProto(ProtoErrorCode::kHttp1ConflictingFraming));
+      auto parsed = detail::ParseContentLengthPart(raw);
+      if (!parsed) return std::unexpected(parsed.error());
+      if (resolved && *resolved != *parsed) return std::unexpected(Error::FromProto(ProtoErrorCode::kHttp1ConflictingFraming));
+      resolved = *parsed;
     }
     return resolved;
   }
@@ -453,9 +453,8 @@ template <std::size_t MaxFields = 64>
   uarch::inplace_vector<HeaderField, MaxFields> out;
   for (const auto& pair : pairs) {
     HeaderField field{};
-    if (!field.name.TryAssign(pair.name) || !field.value.TryAssign(pair.value)) {
-      return std::unexpected(Error::FromProto(ProtoErrorCode::kBufferOverflow));
-    }
+    if (auto r = field.name.TryAssign(pair.name); !r) return std::unexpected(r.error());
+    if (auto r = field.value.TryAssign(pair.value); !r) return std::unexpected(r.error());
     out.push_back(std::move(field));
   }
   return out;

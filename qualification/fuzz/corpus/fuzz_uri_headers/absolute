@@ -1,0 +1,2 @@
+http://user.example:8080/a/./b/../c?q=1#f ../d?x=2
++Host:h

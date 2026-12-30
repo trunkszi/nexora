@@ -3,6 +3,7 @@
 #include <unistd.h>
 
 #include <array>
+#include <cares/resolver/resolver.hpp>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -20,7 +21,78 @@ void Check(bool value, std::source_location location = std::source_location::cur
     std::abort();
   }
 }
-void Exchange(bool insecure) noexcept {
+
+void WireAlert(bool secure) {
+  auto listener = nexora::LoopbackListener::Bind();
+  auto config = nexora::TlsServerConfig::SelfSignedForLocalhost();
+  auto ring = uring::Proactor::Create();
+  Check(listener && config && ring);
+  auto resolver = cares::Resolver<>::Create(*ring, {});
+  Check(resolver.has_value());
+  nexora::TcpTransport client;
+  Check(client.ConnectHost(*resolver, "127.0.0.1", listener->Port(), 2000).has_value());
+  constexpr std::array<std::uint8_t, 5> invalid{22, 3, 3, 65, 1};
+  Check(client.WriteAll(invalid, 2000).has_value());
+  if (secure) {
+    nexora::SecureStream server(*ring);
+    Check(server.Accept(listener->RawFd(), 2000).has_value());
+    Check(!server.StartServer(*config, 2000));
+  } else {
+    int fd = ::accept4(listener->RawFd(), nullptr, nullptr, SOCK_NONBLOCK);
+    Check(fd >= 0);
+    Check(!nexora::TlsTransport::AcceptServer(nexora::TcpTransport(fd), *config, 2000));
+  }
+  std::array<std::uint8_t, 7> alert{};
+  Check(client.ReadSome(alert, 2000) == 7U);
+  Check(alert[0] == 21 && alert[5] == 2 && alert[6] == 22);
+}
+void EncryptedAlert(bool secure) {
+  auto listener = nexora::TcpListener::BindLoopbackV4(0);
+  auto server_config = nexora::TlsServerConfig::SelfSignedForLocalhost();
+  auto client_config = nexora::TlsClientConfig::CreateInsecureForTest();
+  Check(listener && server_config && client_config);
+  auto child = ::fork();
+  Check(child >= 0);
+  if (child == 0) {
+    auto accepted = listener->Accept(2000);
+    Check(accepted.has_value());
+    std::array<std::uint8_t, 1> byte{};
+    if (secure) {
+      auto ring = uring::Proactor::Create();
+      Check(ring.has_value());
+      nexora::SecureStream server(*ring);
+      Check(server.Adopt(accepted->ReleaseFd()).has_value());
+      Check(server.StartServer(*server_config, 2000).has_value());
+      Check(server.WriteAll(byte, 2000).has_value());
+      Check(!server.ReadSome(byte, 2000) && !server.IsOpen());
+    } else {
+      auto server = nexora::TlsTransport::AcceptServer(std::move(*accepted), *server_config, 2000);
+      Check(server && server->WriteAll(byte, 2000));
+      Check(!server->ReadSome(byte, 2000) && !server->IsOpen());
+    }
+    std::_Exit(0);
+  }
+  auto client = nexora::TlsTransport::ConnectClient(listener->LocalEndpoint(), *client_config, "localhost", 2000);
+  Check(client.has_value());
+  // Keep the invalid record out of the server's final handshake read.
+  std::array<std::uint8_t, 1> ready{};
+  Check(client->ReadSome(ready, 2000) == 1U);
+  constexpr std::array<std::uint8_t, 5> overflow{23, 3, 3, 64, 18};
+  Check(client->Tcp().WriteAll(overflow, 2000).has_value());
+  std::array<std::uint8_t, 24> alert{};
+  std::size_t total = 0;
+  while (total < alert.size()) {
+    auto read = client->Tcp().ReadSome(std::span(alert).subspan(total), 2000);
+    Check(read && *read > 0);
+    total += *read;
+  }
+  Check(alert[0] == 23 && alert[3] == 0 && alert[4] == 19);
+  int status = 0;
+  Check(::waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
+void Exchange(bool insecure, bool http11 = false) noexcept {
+  const auto expected = http11 ? nexora::AlpnProtocol::kHttp11 : nexora::AlpnProtocol::kHttp2;
   auto listener = nexora::LoopbackListener::Bind();
   auto server_config = nexora::TlsServerConfig::SelfSignedForLocalhost();
   auto client_config = insecure ? nexora::TlsClientConfig::CreateInsecureForTest() : nexora::TlsClientConfig::CreateDefault();
@@ -36,7 +108,7 @@ void Exchange(bool insecure) noexcept {
     if (!server.Accept(listener->RawFd(), 2000)) std::_Exit(2);
     auto secured = server.StartServer(*server_config, 2000);
     if (!insecure) std::_Exit(secured ? 3 : 0);
-    if (!secured || server.Alpn() != nexora::AlpnProtocol::kHttp2) std::_Exit(4);
+    if (!secured || server.Alpn() != expected) std::_Exit(4);
     std::array<std::uint8_t, 4> bytes{};
     auto read = server.ReadSome(bytes, 2000);
     if (!read || *read != 4 || !server.WriteAll(bytes, 2000) || !server.SendCloseNotify(2000)) std::_Exit(5);
@@ -49,11 +121,13 @@ void Exchange(bool insecure) noexcept {
     nexora::SecureStream client(*ring);
     const cares::Endpoint endpoint{cares::IpAddress::FromV4HostOrder(0x7f000001U), listener->Port()};
     Check(client.Connect(endpoint, 2000).has_value());
-    auto secured = client.StartClient(*client_config, "localhost", 2000);
+    constexpr std::array offer{nexora::AlpnProtocol::kHttp11};
+    auto secured = http11 ? client.StartClient(*client_config, "localhost", 2000, offer)
+                          : client.StartClient(*client_config, "localhost", 2000);
     if (!insecure) {
       Check(!secured && secured.error() == nexora::Error::FromProto(nexora::ProtoErrorCode::kTlsVerifyFailed));
     } else {
-      Check(secured.has_value() && client.Alpn() == nexora::AlpnProtocol::kHttp2);
+      Check(secured.has_value() && client.Alpn() == expected);
       constexpr std::array<std::uint8_t, 4> request{4, 3, 2, 1};
       Check(client.WriteAll(request, 2000).has_value());
       std::array<std::uint8_t, 4> response{};
@@ -363,9 +437,14 @@ void FailedStartClientBlocksPlaintext() noexcept {
 }
 }  // namespace
 int main() {
+  EncryptedAlert(false);
+  EncryptedAlert(true);
+  WireAlert(false);
+  WireAlert(true);
   TruncatedTlsReturnsIoError();
   FailedStartClientBlocksPlaintext();
   Exchange(true);
+  Exchange(true, true);
   Exchange(false);
   LosslessTlsFlushAndDeferredReadError();
   ReadPlainUnderTxPressure();

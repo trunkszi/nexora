@@ -4,11 +4,14 @@
 
 #include <array>
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <nexora/dispatch/completion_routes.hpp>
 #include <nexora/socket/tcp_transport.hpp>
 #include <nexora/socket/uring_socket.hpp>
+#include <nexora/transport/detail/uring_transport.hpp>
+#include <optional>
 
 namespace {
 
@@ -97,6 +100,120 @@ int SharedProactorTeardownKeepsSibling() noexcept {
   return 0;
 }
 
+constexpr std::uint8_t kTriggerSubsystemId = 9;
+
+struct SiblingObserver {
+  nexora::CompletionRoutes<4>& routes;
+  int errors{0};
+  void OnForeignDeliveries(std::span<const uring::Delivery> deliveries) noexcept {
+    if (!routes.DispatchBatch(deliveries)) ++errors;
+  }
+};
+
+// A callback cannot drive the ring, so the timed-out read stays parked.
+struct TimedOutRead {
+  nexora::detail::UringTransport& transport;
+  [[nodiscard]] static bool CanRoute(std::uint8_t id) noexcept { return id == kTriggerSubsystemId; }
+  [[nodiscard]] uring::Result<void> DispatchBatch(std::span<const uring::Delivery>) noexcept {
+    std::array<std::uint8_t, 1> byte{};
+    if (transport.ReadSome(byte, 1)) return std::unexpected(uring::UringErrorCode::kInvalid);
+    return {};
+  }
+};
+
+std::size_t TransportParkedCount(const void* transport) noexcept {
+  return static_cast<const nexora::detail::UringTransport*>(transport)->ParkedCount();
+}
+
+enum class Sibling : std::uint8_t { kNone, kOwnDriver, kResolverObserver };
+
+// Draining parked operations on a shared ring must leave every sibling completion to its owner.
+int DrainParkedKeepsSibling(Sibling sibling) noexcept {
+  auto proactor = uring::Proactor::Create(64);
+  if (!proactor) return 20;
+  std::array<int, 2> parked{-1, -1};
+  std::array<int, 2> live{-1, -1};
+  if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, parked.data()) != 0 ||
+      ::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, live.data()) != 0)
+    return 21;
+  PeerFds peers{.left = parked[1], .right = live[1]};
+
+  nexora::CompletionRoutes<4> routes{};
+  auto socket = nexora::IoUringSocket::FromRawFd(live[0], nexora::SocketWord::OpenWord());
+  if (!socket.BindProactor(*proactor, routes) ||
+      !routes.Register(
+          nexora::CompletionRoute::BindClaiming<nexora::kSocketSubsystemId, nexora::IoUringSocket, kOnDelivery>(&socket)))
+    return 22;
+  if (sibling != Sibling::kNone && !socket.SubmitRecv(16)) return 23;
+
+  SiblingObserver observer{.routes = routes};
+  std::optional<cares::Resolver<>> resolver{};
+  if (sibling == Sibling::kResolverObserver) {
+    auto created = cares::Resolver<>::FromSystem(*proactor);
+    if (!created) return 24;
+    resolver.emplace(std::move(*created));
+    resolver->BindForeignRouter(&observer);
+  }
+
+  nexora::detail::UringTransport transport(*proactor);
+  TimedOutRead trigger{transport};
+  if (!transport.Adopt(parked[0]) || !proactor->Arm(kTriggerSubsystemId, uring::ops::PrepareNop()) ||
+      !proactor->WaitCompletions(1, std::chrono::seconds(1), trigger) || transport.ParkedCount() != 1)
+    return 25;
+
+  constexpr std::array<std::uint8_t, 4> payload{'p', 'i', 'n', 'g'};
+  if (sibling != Sibling::kNone && ::send(peers.right, payload.data(), payload.size(), MSG_NOSIGNAL) != 4) return 26;
+  nexora::detail::DrainParkedOnProactor(*proactor, resolver ? &*resolver : nullptr, &TransportParkedCount, &transport);
+  if (sibling != Sibling::kOwnDriver && transport.ParkedCount() != 0) return 27;
+
+  for (int step = 0; step < 16 && proactor->InFlight() != 0; ++step)
+    static_cast<void>(proactor->WaitCompletions(1, std::chrono::milliseconds(50), routes));
+  if (transport.ParkedCount() != 0 || ::fcntl(parked[0], F_GETFD) != -1 || errno != EBADF) return 28;
+  if (sibling != Sibling::kNone &&
+      (socket.InFlightOps() != 0 || socket.LastRxResult() != 4 || std::memcmp(socket.RxBuffer().data(), "ping", 4) != 0))
+    return 29;
+  return (observer.errors == 0 && proactor->InFlight() == 0) ? 0 : 30;
+}
+
+struct DropSocket {
+  std::optional<nexora::IoUringSocket>& socket;
+  [[nodiscard]] static bool CanRoute(std::uint8_t id) noexcept { return id == kTriggerSubsystemId; }
+  [[nodiscard]] uring::Result<void> DispatchBatch(std::span<const uring::Delivery>) noexcept {
+    socket.reset();
+    return {};
+  }
+};
+
+// A route table may be destroyed before the kernel completes the operations it quarantined.
+int DestroyedRoutesKeepPendingFd() noexcept {
+  auto proactor = uring::Proactor::Create(64);
+  if (!proactor) return 40;
+  std::array<int, 2> pair{-1, -1};
+  if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, pair.data()) != 0) return 41;
+  PeerFds peer{.left = pair[1]};
+  {
+    nexora::CompletionRoutes<4> routes{};
+    std::optional<nexora::IoUringSocket> socket{nexora::IoUringSocket::FromRawFd(pair[0], nexora::SocketWord::OpenWord())};
+    if (!socket->BindProactor(*proactor, routes) || !socket->SubmitRecv(16)) return 42;
+    DropSocket trigger{socket};
+    if (!proactor->Arm(kTriggerSubsystemId, uring::ops::PrepareNop()) ||
+        !proactor->WaitCompletions(1, std::chrono::seconds(1), trigger) || routes.Quarantine().ActiveCount() != 1)
+      return 43;
+  }
+  if (::fcntl(pair[0], F_GETFD) == -1) return 44;
+  nexora::CompletionRoutes<4> successor{};
+  for (int step = 0; step < 16 && proactor->InFlight() != 0; ++step)
+    static_cast<void>(proactor->WaitCompletions(1, std::chrono::milliseconds(50), successor));
+  if (::fcntl(pair[0], F_GETFD) != -1 || errno != EBADF || proactor->InFlight() != 0) return 45;
+  return 0;
+}
+
 }  // namespace
 
-int main() { return SharedProactorTeardownKeepsSibling(); }
+int main() {
+  if (const int failed = SharedProactorTeardownKeepsSibling(); failed != 0) return failed;
+  for (const auto sibling : {Sibling::kNone, Sibling::kOwnDriver, Sibling::kResolverObserver}) {
+    if (const int failed = DrainParkedKeepsSibling(sibling); failed != 0) return failed;
+  }
+  return DestroyedRoutesKeepPendingFd();
+}
