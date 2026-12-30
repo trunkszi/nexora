@@ -272,9 +272,26 @@ int HpackStaticAndDynamic() {
   return 0;
 }
 
+int TableTransactions() {
+  nexora::HpackEncoder enc;
+  for (auto size : {3000U, 2000U, 1000U, 800U, 0U, 128U}) enc.SetMaxTableSize(size);
+  std::array<std::uint8_t, 128> buf{};
+  auto fields = std::array{Field("x-a", "first"), Field("x-b", "second")};
+  if (enc.Encode(fields, std::span(buf).first(14))) return Fail(__LINE__);
+  auto n = enc.Encode(fields, buf);
+  if (!n || buf[0] != 0x20 || buf[1] != 0x3f || buf[2] != 97) return Fail(__LINE__);
+  nexora::HpackDecoder dec;
+  std::array<nexora::HeaderField, 2> got{};
+  auto count = dec.Decode(std::span(buf).first(*n), got);
+  if (!count || *count != 2 || got[0].value != "first") return Fail(__LINE__);
+  if (dec.Decode(std::array<std::uint8_t, 3>{0x20, 0x20, 0x20}, got)) return Fail(__LINE__);
+  return 0;
+}
+
 }  // namespace
 
 int main() {
+  if (const int line = TableTransactions()) return line;
   if (const int line = FrameRoundTrip()) return line;
   if (const int line = SettingsBounds()) return line;
   if (const int line = HuffmanVector()) return line;

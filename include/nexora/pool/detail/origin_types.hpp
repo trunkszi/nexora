@@ -146,10 +146,10 @@ enum class OriginState : std::uint8_t {
              bit(OriginState::kIdle) | bit(OriginState::kDraining) | bit(OriginState::kClosed);
     case OriginState::kReadyHttp1:
       return bit(OriginState::kResolvingDns) | bit(OriginState::kConnecting) | bit(OriginState::kReadyHttp1) |
-             bit(OriginState::kIdle) | bit(OriginState::kDraining) | bit(OriginState::kClosed);
+             bit(OriginState::kReadyHttp2) | bit(OriginState::kIdle) | bit(OriginState::kDraining) | bit(OriginState::kClosed);
     case OriginState::kReadyHttp2:
-      return bit(OriginState::kResolvingDns) | bit(OriginState::kConnecting) | bit(OriginState::kReadyHttp2) |
-             bit(OriginState::kIdle) | bit(OriginState::kDraining) | bit(OriginState::kClosed);
+      return bit(OriginState::kResolvingDns) | bit(OriginState::kConnecting) | bit(OriginState::kReadyHttp1) |
+             bit(OriginState::kReadyHttp2) | bit(OriginState::kIdle) | bit(OriginState::kDraining) | bit(OriginState::kClosed);
     case OriginState::kDraining:
     case OriginState::kClosed:
       return bit(OriginState::kIdle) | bit(OriginState::kClosed);

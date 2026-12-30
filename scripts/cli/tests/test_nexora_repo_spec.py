@@ -224,3 +224,23 @@ def test_native_probes_reject_hardware_division():
         probe_audit.audit_instructions(
             probe_audit.parse_disassembly(listing), Output(), "fixture.o"
         )
+
+
+@pytest.mark.parametrize("tail", [
+    ["call abort"], ["push rax", "call abort"], ["sub rsp, 0x8", "call abort"],
+    ["push r12", "callq abort"], ["sub rsp, 8", "call abort"],
+])
+def test_terminal_abort_alignment(tail):
+    probe_audit.audit_abi({"nexora_probe_socket_step": ["ret", *tail]}, Output(), "probe.o")
+
+
+@pytest.mark.parametrize("code", [
+    ["push rax", "call abort", "ret"], ["push rbx", "ret", "call abort"],
+    ["ret", "push rax", "call helper"], ["ret", "push rbx", "push r12", "call abort"],
+    ["ret", "push rax", "call abort", "nop"], ["ret", "sub rsp, 16", "call abort"],
+    ["ret", "pop rax", "call abort"], ["call abort"], ["ret", "call abort_helper"],
+    ["ret", "call abort", "ret"], ["ret", "push 1", "call abort"],
+])
+def test_leaf_rejects_other_frames(code):
+    with pytest.raises(RuntimeError):
+        probe_audit.audit_abi({"nexora_probe_socket_step": code}, Output(), "probe.o")

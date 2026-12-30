@@ -1,21 +1,301 @@
 #include <array>
+#include <cstdio>
 #include <cstdlib>
+#include <new>
+#include <nexora/client/detail/http_connection.hpp>
+#include <nexora/client/ws_client.hpp>
 #include <nexora/http/headers.hpp>
 #include <nexora/http/message.hpp>
+#include <nexora/http1/http1_body.hpp>
+#include <nexora/server/http_server.hpp>
+#include <nexora/socket/memory_pipe.hpp>
+#include <nexora/websocket/codec.hpp>
+#include <source_location>
 #include <string>
 #include <string_view>
 #include <type_traits>
 #include <utility>
 
+#include "../http2/link.hpp"
+
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define NEXORA_ASAN_INTERCEPTS_NEW 1
+#endif
+#endif
+
+#if !defined(__SANITIZE_ADDRESS__) && !defined(NEXORA_ASAN_INTERCEPTS_NEW)
+namespace {
+thread_local int remaining = -1;
+thread_local bool include_throwing = false;
+thread_local long live = 0;
+struct FailAllocation {
+  int previous;
+  bool previous_throwing;
+  explicit FailAllocation(int skip = 0, bool all = false) noexcept
+      : previous(std::exchange(remaining, skip)), previous_throwing(std::exchange(include_throwing, all)) {}
+  ~FailAllocation() {
+    remaining = previous;
+    include_throwing = previous_throwing;
+  }
+};
+[[gnu::noinline]] void* Allocate(std::size_t n, bool throwing) noexcept {
+  if ((!throwing || include_throwing) && remaining >= 0 && remaining-- == 0) return nullptr;
+  void* p = std::malloc(n ? n : 1);
+  if (p) ++live;
+  return p;
+}
+[[gnu::noinline]] void Release(void* p) noexcept {
+  if (p) --live;
+  std::free(p);
+}
+}  // namespace
+void* operator new(std::size_t n, const std::nothrow_t&) noexcept { return Allocate(n, false); }
+void* operator new(std::size_t n) {
+  if (auto* p = Allocate(n, true)) return p;
+  std::abort();
+}
+void* operator new[](std::size_t n) { return ::operator new(n); }
+void* operator new[](std::size_t n, const std::nothrow_t& tag) noexcept { return ::operator new(n, tag); }
+void operator delete(void* p) noexcept { Release(p); }
+void operator delete(void* p, std::size_t) noexcept { Release(p); }
+void operator delete[](void* p) noexcept { Release(p); }
+void operator delete[](void* p, std::size_t) noexcept { Release(p); }
+#endif
+
 namespace {
 
-void Check(bool condition) noexcept {
+void Check(bool condition, std::source_location where = std::source_location::current()) noexcept {
   if (!condition) {
+    std::fprintf(stderr, "failed at %u\n", where.line());
     std::abort();
   }
 }
 
+#if !defined(__SANITIZE_ADDRESS__) && !defined(NEXORA_ASAN_INTERCEPTS_NEW)
+void ExpectOom(auto&& op) {
+  FailAllocation fail;
+  auto r = op();
+  Check(!r && r.error() == nexora::Error::FromErrno(ENOMEM));
+}
+// Stop only when the complete successful path runs without hitting the fault.
+void Sweep(const char* label, auto make, auto run) {
+  for (int index = 0;; ++index) {
+    const auto before = live;
+    bool injected = false;
+    {
+      auto endpoint = make();
+      FailAllocation fail(index, true);
+      auto result = run(endpoint);
+      injected = remaining < 0;
+      Check(injected ? (!result && result.error() == nexora::Error::FromErrno(ENOMEM)) : result.has_value());
+    }
+    Check(live == before);
+    if (!injected) {
+      Check(index > 0);
+      std::printf("%s: %d allocation failures\n", label, index);
+      return;
+    }
+  }
+}
+
+struct Echo {
+  bool received = false;
+  nexora::Result<void> Call(nexora::RequestContext& ctx, nexora::Request request, nexora::Responder responder) noexcept {
+    Check(ctx.target.size() == 301 && request.body.Size() == 300);
+    Check(request.headers.Get("x-large").value_or("").size() == 300);
+    Check(request.trailers.Get("x-tail").value_or("").size() == 300);
+    received = true;
+    return responder.Respond(nexora::Response::WithStatus(nexora::StatusCode{200}));
+  }
+};
+
+void ExchangeFailures() {
+  // CPU discovery is process setup. Only exchange allocations belong to the fault sweep.
+  (void)nexora::detail::ActiveScanTier();
+  using namespace nexora;
+  const std::string large(300, 'x');
+  const auto suffix = "X-Large: " + large + "\r\nConnection: close\r\nContent-Length: 3\r\n\r\nabc";
+  const auto request = "POST / HTTP/1.1\r\nHost: example.org\r\n" + suffix;
+  const auto response = "HTTP/1.1 200 OK\r\n" + suffix;
+  auto validate = [&](auto decoded) -> Result<void> {
+    if (!decoded) return std::unexpected(decoded.error());
+    Check(decoded->has_value() && (**decoded).keep_alive == Http1KeepAlive::kClose);
+    Check((**decoded).message.headers.Get("x-large") == large && (**decoded).message.body.AsStringView() == "abc");
+    return {};
+  };
+  Sweep(
+      "request", [] { return Http1ServerCodec<>{}; },
+      [&](auto& codec) { return validate(codec.DecodeRequest(Bytes::FromString(request).Span())); });
+  Sweep(
+      "response", [] { return Http1ClientCodec<>{}; },
+      [&](auto& codec) { return validate(codec.DecodeResponse(Bytes::FromString(response).Span())); });
+  Headers<> headers, trailers;
+  Check(headers.Add("x-large", large) && trailers.Add("x-tail", large));
+  auto uri = Uri::Parse("ws://example.org/");
+  Check(uri.has_value());
+  Sweep("upgrade", [] { return WebSocketClient{}; }, [&](auto& ws) { return ws.Start(*uri, headers); });
+  Http2Connection client(Http2Role::kClient);
+  Check(client.InitiateHandshake().has_value());
+  auto id = client.OpenStream();
+  Check(id && client.SubmitRequestHeaders(*id, Method::kPost, "https", "example.org", "/" + large, headers, false));
+  auto sent = client.SubmitData(*id, Bytes::FromString(large).Span(), false);
+  Check(sent && *sent == large.size() && client.SubmitTrailers(*id, trailers));
+  Echo echo;
+  Sweep(
+      "http2",
+      [&] {
+        echo.received = false;
+        return HttpServer(HttpService::Bind<&Echo::Call>(echo));
+      },
+      [&](auto& server) {
+        auto result = server.Feed(client.PendingOutput());
+        auto out = server.PendingOutput();
+        while (!out.empty()) {
+          auto frame = DecodeFrame(out);
+          Check(frame && frame->header.type != Http2FrameType::kRstStream);
+          out = out.subspan(kHttp2FrameHeaderSize + frame->header.length);
+        }
+        Check(!result || echo.received);
+        return result;
+      });
+}
+void StorageFailures() {
+  using namespace nexora;
+  auto bytes = Bytes::CopyFromString("abc");
+  ExpectOom([&] { return Bytes::TryCopyFromSlice(bytes.Span()); });
+  ExpectOom([] { return Bytes::TryCopyFromString("abc"); });
+  ExpectOom([&] { return bytes.TryClone(); });
+  ExpectOom([&] { return bytes.TrySplitTo(1); });
+  ExpectOom([&] { return bytes.TrySplitOff(1); });
+  Check(bytes.AsStringView() == "abc");
+  ByteBuffer buf(3);
+  Check(buf.TryAppendString("abc").has_value());
+  ExpectOom([&] { return buf.TryReserve(1); });
+  ExpectOom([&] { return buf.TryAppend(bytes.Span()); });
+  ExpectOom([&] { return buf.TryFreeze(); });
+  ExpectOom([&] { return buf.TrySplitTo(1); });
+  Check(buf.AsStringView() == "abc");
+  std::string large(256, 'A');
+  auto value = HeaderValueText::TryFrom(large);
+  Check(value.has_value());
+  ExpectOom([&] { return value->TryClone(); });
+  large.push_back('B');
+  ExpectOom([&] { return value->TryAssign(large); });
+  ExpectOom([&] { return value->TryAssignLower(large); });
+  Check(value->View() == std::string_view(large).substr(0, 256));
+  Headers<> fields;
+  Check(fields.Add("key", "old").has_value());
+  ExpectOom([&] { return fields.Add("other", large); });
+  ExpectOom([&] { return fields.Set("key", large); });
+  Check(fields.Size() == 1 && fields.Get("key") == "old");
+  Check(fields.Set("key", large).has_value());
+  ExpectOom([&] { return fields.TryClone(); });
+  ExpectOom([] { return Request::Post("https://example.org/", "test"); });
+  ExpectOom([] { return MemoryPipe::CreatePair(); });
+  auto pair = MemoryPipe::CreatePair(8);
+  Check(pair.has_value());
+  ExpectOom([&] { return pair->client.WriteString("abc"); });
+  Check(pair->client.WriteString("abc").has_value());
+}
+void CodecFailures() {
+  using namespace nexora;
+  http1_detail::BodyFeed<32, 128> body;
+  Check(body.Begin({http1_detail::Framing::Kind::kLength, 3}, 0, 128).has_value());
+  const auto data = Bytes::FromString("abc");
+  ExpectOom([&] { return body.Push(data.Span()); });
+  Check(body.Begin({http1_detail::Framing::Kind::kUntilClose, 0}, 0, 128) && body.Push(data.Span()));
+  ExpectOom([&] { return body.FinishEof(); });
+  auto ws = WebSocketCodec<128>::Client();
+  constexpr std::array<std::uint8_t, 3> text{0x81, 1, 'a'};
+  ExpectOom([] { return TryMakeWebSocketText("abc"); });
+  ExpectOom([&] { return ws.DecodeMessage(text); });
+  ws.Reset();
+  ExpectOom([&] { return ws.EncodeMessage({.kind = WebSocketMessageKind::kClose, .close_code = 1000}); });
+}
+void EndpointFailures() {
+  using namespace nexora;
+  ExpectOom([] {
+    detail::HttpClientConnection conn;
+    return conn.UseHttp2();
+  });
+  ExpectOom([] {
+    HttpServer server;
+    return server.Pump();
+  });
+  {
+    detail::HttpClientConnection conn;
+    ExpectOom([&] { return conn.UseHttp2(); });
+    Check(!conn.IsHttp2());
+  }
+  {
+    HttpServer server;
+    ExpectOom([&] { return server.SetNegotiatedAlpn(AlpnProtocol::kHttp2); });
+  }
+  WebSocketClient ws;
+  auto uri = Uri::Parse("wss://localhost/");
+  Check(uri.has_value());
+  ExpectOom([&] { return ws.Connect(*uri); });
+  ExpectOom([&] { return ws.SendText("test"); });
+}
+void Http2Failures() {
+  using namespace nexora;
+  for (int i = 0; i < 8; ++i) {
+    FailAllocation fail(i);
+    Http2Connection conn(Http2Role::kClient);
+    auto start = conn.InitiateHandshake();
+    Check(!start && start.error().SysErrno() == ENOMEM);
+    auto ping = conn.SubmitPing(0);
+    Check(!ping && ping.error().SysErrno() == ENOMEM);
+    Check(conn.FeedBytes({}).ErrorValue().SysErrno() == ENOMEM);
+  }
+  Headers<> headers;
+  Check(headers.Add("x-large", std::string(256, 'a')).has_value());
+  {
+    test::Link link;
+    Check(link.Handshake() == 0);
+    auto id = link.client.OpenStream();
+    Check(id.has_value());
+    ExpectOom([&] { return link.client.SubmitRequestHeaders(*id, Method::kGet, "https", "example.org", "/", headers, true); });
+    Check(link.client.ActiveStreamCount() == 0 && link.client.PendingOutput().empty());
+  }
+  for (int i = 0; i < 2; ++i) {
+    test::Link link;
+    Check(link.Handshake() == 0);
+    auto id = link.client.OpenStream();
+    Check(id && link.client.SubmitRequestHeaders(*id, Method::kGet, "https", "example.org", "/", headers, true));
+    FailAllocation fail(i);
+    auto result = link.server.FeedBytes(link.client.PendingOutput());
+    Check(!result.Ok() && result.ErrorValue().SysErrno() == ENOMEM);
+  }
+  for (int i = 0; i < 2; ++i) {
+    test::Link link;
+    Check(link.Handshake() == 0);
+    auto id = link.client.OpenStream();
+    Check(id && link.client.SubmitRequestHeaders(*id, Method::kPost, "https", "example.org", "/", {}, false));
+    Check(link.Pump() == 0);
+    Check(link.client.SubmitData(*id, Bytes::FromString("abc").Span(), true).has_value());
+    FailAllocation fail(i);
+    auto result = link.server.FeedBytes(link.client.PendingOutput());
+    Check(!result.Ok() && result.ErrorValue().SysErrno() == ENOMEM);
+  }
+}
+#endif
+static_assert([] {
+  auto text = nexora::HeaderText<2, 8>::TryFrom("abc");
+  auto data = nexora::Bytes::TryCopyFromString("abc");
+  if (!text || !data) return false;
+  auto copy = text->TryClone();
+  auto tail = data->TrySplitOff(1);
+  return copy && copy->View() == "abc" && tail && tail->Size() == 2 && data->Size() == 1;
+}());
 void TestHeaderReplacementAndRemoval() noexcept {
+  nexora::ByteBuffer buf(3);
+  Check(buf.AppendString("abc").has_value());
+  buf.Consume(1);
+  Check(buf.TryAppend(buf.ReadableSpan()).has_value() && buf.AsStringView() == "bcbc");
+  Check(buf.TryAppendString(buf.AsStringView()).has_value() && buf.AsStringView() == "bcbcbcbc");
+
   nexora::Headers<8> headers;
   Check(headers.Append("X-Token", "old").has_value());
   Check(headers.Append("Set-Cookie", "a=1").has_value());
@@ -80,6 +360,8 @@ void TestContentLengthValidation() noexcept {
   Check(empty_cl.has_value() && !empty_cl->has_value());
 
   Check(headers.Append("Content-Length", " 5,\t005 ").has_value());
+  Check(!headers.ContentLength());
+  headers.Clear();
   Check(headers.Append("CONTENT-LENGTH", "5").has_value());
   auto valid_cl = headers.ContentLength();
   Check(valid_cl.has_value() && valid_cl->has_value() && **valid_cl == 5U);
@@ -218,6 +500,13 @@ static_assert(nexora::VersionAsStr(nexora::Version::kHttp10) == "HTTP/1.0");
 static_assert(nexora::VersionAsStr(nexora::Version::kHttp2) == "HTTP/2.0");
 
 int main() {
+#if !defined(__SANITIZE_ADDRESS__) && !defined(NEXORA_ASAN_INTERCEPTS_NEW)
+  ExchangeFailures();
+  StorageFailures();
+  CodecFailures();
+  EndpointFailures();
+  Http2Failures();
+#endif
   TestHeaderReplacementAndRemoval();
   TestContentLengthValidation();
   TestTransferCodingChunked();

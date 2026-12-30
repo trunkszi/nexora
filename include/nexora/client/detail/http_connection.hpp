@@ -32,9 +32,8 @@ struct ClientDriveSpec {
     return std::unexpected(Error::FromProto(ProtoErrorCode::kInvalidHeaderValue));
   }
   HeaderField probe{};
-  if (!probe.value.TryAssign(authority) || !probe.value.TryAssign(path)) {
-    return std::unexpected(Error::BufferOverflow());
-  }
+  if (auto r = probe.value.TryAssign(authority); !r) return r;
+  if (auto r = probe.value.TryAssign(path); !r) return r;
   std::size_t wire_budget = kHttp2FrameHeaderSize + 32uz + authority.size() + path.size();
   for (const auto& field : req.headers.Fields()) {
     const std::string_view name = field.name;
@@ -44,26 +43,25 @@ struct ClientDriveSpec {
     if (!IsValidHttp2HeaderName(name, false) || hop_by_hop) {
       return std::unexpected(Error::FromProto(ProtoErrorCode::kHttp2ProtocolError));
     }
-    if (!IsValidHeaderValue(value)) return std::unexpected(Error::FromProto(ProtoErrorCode::kInvalidHeaderValue));
-    if (!probe.name.TryAssign(name) || !probe.value.TryAssign(value)) {
-      return std::unexpected(Error::BufferOverflow());
-    }
+    if (Http2ValueBoundary(value) || !IsValidHeaderValue(value))
+      return std::unexpected(Error::FromProto(ProtoErrorCode::kInvalidHeaderValue));
+    if (auto r = probe.name.TryAssign(name); !r) return r;
+    if (auto r = probe.value.TryAssign(value); !r) return r;
     wire_budget += 8uz + name.size() + value.size();
   }
   if (req.trailers.Size() > 72uz) return std::unexpected(Error::BufferOverflow());
   for (const auto& field : req.trailers.Fields()) {
     const std::string_view name = field.name;
     const std::string_view value = field.value;
-    const bool edged =
-        (!name.empty() && (name.front() == ' ' || name.front() == '\t' || name.back() == ' ' || name.back() == '\t')) ||
-        (!value.empty() && (value.front() == ' ' || value.front() == '\t' || value.back() == ' ' || value.back() == '\t'));
     const bool hop_by_hop = name == "connection" || name == "keep-alive" || name == "proxy-connection" ||
                             name == "transfer-encoding" || name == "upgrade" || (name == "te" && value != "trailers");
     if (!IsValidHttp2HeaderName(name, false) || hop_by_hop) {
       return std::unexpected(Error::FromProto(ProtoErrorCode::kHttp2ProtocolError));
     }
-    if (edged || !IsValidHeaderValue(value)) return std::unexpected(Error::FromProto(ProtoErrorCode::kInvalidHeaderValue));
-    if (!probe.name.TryAssign(name) || !probe.value.TryAssign(value)) return std::unexpected(Error::BufferOverflow());
+    if (name == "content-length" || Http2ValueBoundary(value) || !IsValidHeaderValue(value))
+      return std::unexpected(Error::FromProto(ProtoErrorCode::kInvalidHeaderValue));
+    if (auto r = probe.name.TryAssign(name); !r) return r;
+    if (auto r = probe.value.TryAssign(value); !r) return r;
   }
   wire_budget += (wire_budget / 16384uz) * kHttp2FrameHeaderSize;
   if (pending_out_bytes >= 65536uz || (65536uz - pending_out_bytes) < wire_budget) {
@@ -91,6 +89,7 @@ class HttpClientConnection {
     RequestId id{};
     Request request{};
     ResponseCallback callback{};
+    std::unique_ptr<Completion> completion{};
     std::chrono::steady_clock::time_point deadline{};
     std::optional<Response> response{};
     std::uint32_t stream{0};
@@ -117,7 +116,7 @@ class HttpClientConnection {
   std::unique_ptr<Http2Connection> http2_{};
   BytesMut<65536> input_{};
   BytesMut<65536> output_{};
-  std::unique_ptr<std::array<Pending, 64>> pending_{std::make_unique<std::array<Pending, 64>>()};
+  std::unique_ptr<std::array<Pending, 64>> pending_{new (std::nothrow) std::array<Pending, 64>{}};
   uarch::Bitmap64 active_{};
   std::array<std::uint32_t, 64> order_{};
   std::uint32_t order_head_{0};
@@ -155,13 +154,15 @@ class HttpClientConnection {
     const auto id = (*pending_)[slot].id;
     const bool pending_internal = (*pending_)[slot].internal;
     auto callback = std::move((*pending_)[slot].callback);
+    auto completion = std::move((*pending_)[slot].completion);
     (*pending_)[slot] = Pending{};
     active_ = active_.clear(slot);
     if (completion_hook_) completion_hook_(id);
     if (callback && pending_internal)
       callback(std::move(response));
     else if (callback) {
-      auto completion = std::make_unique<Completion>(std::move(callback), std::move(response));
+      completion->callback = std::move(callback);
+      completion->response = std::move(response);
       auto* tail = completion.get();
       if (completion_tail_)
         completion_tail_->next = std::move(completion);
@@ -257,7 +258,14 @@ class HttpClientConnection {
         pending.response.emplace();
         pending.response->status = event->status;
         pending.response->version = Version::kHttp2;
-        pending.response->headers = event->headers;
+        {
+          auto copy = event->headers.TryClone();
+          if (!copy) {
+            Finish(*slot, std::unexpected(copy.error()));
+            return std::unexpected(copy.error());
+          }
+          pending.response->headers = std::move(*copy);
+        }
       } else if (event->kind == Http2Event::Kind::kData) {
         if (event->data.size() > config_.max_body_size - pending.received) {
           ResetStreamOrDrain(pending.stream, Http2ErrorCode::kCancel);
@@ -273,7 +281,14 @@ class HttpClientConnection {
           pending.unreplenished = 0;
         ReplenishWindows();
       } else if (event->kind == Http2Event::Kind::kTrailers) {
-        if (pending.response) pending.response->trailers = event->headers;
+        if (pending.response) {
+          auto copy = event->headers.TryClone();
+          if (!copy) {
+            Finish(*slot, std::unexpected(copy.error()));
+            return std::unexpected(copy.error());
+          }
+          pending.response->trailers = std::move(*copy);
+        }
       } else if (event->kind == Http2Event::Kind::kStreamReset) {
         Finish(*slot, std::unexpected(event->error_code == Http2ErrorCode::kNoError ? Error::Cancelled()
                                                                                     : Error::FromHttp2(event->error_code)));
@@ -291,13 +306,19 @@ class HttpClientConnection {
           ReplenishWindows(true);
           continue;
         }
-        pending.response->body = Bytes::CopyFromSlice(event->data);
+        auto copy = Bytes::TryCopyFromSlice(event->data);
+        if (!copy) {
+          Finish(*slot, std::unexpected(copy.error()));
+          return std::unexpected(copy.error());
+        }
+        pending.response->body = std::move(*copy);
         auto response = std::move(*pending.response);
         Finish(*slot, std::move(response));
         ReplenishWindows();
       }
       if (stream_hook_) {
-        auto node = std::make_unique<StreamEvent>(stream_hook_, id, std::move(*event));
+        std::unique_ptr<StreamEvent> node(new (std::nothrow) StreamEvent{stream_hook_, id, std::move(*event)});
+        if (!node) return std::unexpected(Error::FromErrno(ENOMEM));
         auto* tail = node.get();
         if (stream_event_tail_)
           stream_event_tail_->next = std::move(node);
@@ -323,6 +344,7 @@ class HttpClientConnection {
   HttpClientConnection& operator=(const HttpClientConnection&) = delete ("connection owns pending protocol state");
   ~HttpClientConnection() noexcept { CancelAll(); }
   [[nodiscard]] Result<void> UseHttp2() noexcept {
+    if (!pending_) return std::unexpected(Error::FromErrno(ENOMEM));
     if (flags_.test<^^ClientDriveSpec::driving>() || http2_ || !active_.is_empty() || !input_.Empty() || !output_.Empty())
       return std::unexpected(Error::FromRuntime(RuntimeErrorCode::kInvalidState));
     // Deferred StreamHook events outlive FeedBytes, so payloads must be owned rather than arena-borrowed.
@@ -330,8 +352,11 @@ class HttpClientConnection {
     Http2Limits limits{};
     limits.coalesce_message_body = true;
     limits.max_coalesced_body_bytes = std::max<std::size_t>(262144uz, config_.max_body_size);
-    http2_ = std::make_unique<Http2Connection>(Http2Role::kClient, config_.http2, limits);
-    return http2_->InitiateHandshake();
+    std::unique_ptr<Http2Connection> next(new (std::nothrow) Http2Connection(Http2Role::kClient, config_.http2, limits));
+    if (!next) return std::unexpected(Error::FromErrno(ENOMEM));
+    if (auto r = next->InitiateHandshake(); !r) return r;
+    http2_ = std::move(next);
+    return {};
   }
   void SetCompletionHook(cares::Delegate<void(RequestId)> hook) noexcept { completion_hook_ = hook; }
   void SetStreamHook(cares::Delegate<void(RequestId, const Http2Event&)> hook) noexcept { stream_hook_ = hook; }
@@ -347,6 +372,7 @@ class HttpClientConnection {
   }
   [[nodiscard]] Result<void> Submit(RequestId id, Request request, ResponseCallback callback,
                                     std::chrono::steady_clock::time_point deadline, bool internal = false) noexcept {
+    if (!pending_) return std::unexpected(Error::FromErrno(ENOMEM));
     if (flags_.test<^^ClientDriveSpec::draining>() || !callback)
       return std::unexpected(Error::FromRuntime(RuntimeErrorCode::kInvalidState));
     if (request.body.Size() > config_.max_request_body_size || request.uri.Host().empty())
@@ -359,6 +385,11 @@ class HttpClientConnection {
       return std::unexpected(Error::BufferOverflow());
     }
     auto& pending = (*pending_)[*slot];
+    // Completion may run during teardown, when no caller can accept an allocation error.
+    if (!internal) {
+      pending.completion.reset(new (std::nothrow) Completion{});
+      if (!pending.completion) return std::unexpected(Error::FromErrno(ENOMEM));
+    }
     pending.internal = internal;
     pending.id = id;
     pending.request = std::move(request);
@@ -375,9 +406,11 @@ class HttpClientConnection {
       }
       pending.stream = *stream;
       const bool ended = pending.request.body.Empty() && pending.request.trailers.Empty();
-      encoded = http2_->SubmitRequestHeaders(*stream, pending.request.method, pending.request.uri.IsTls() ? "https" : "http",
-                                             pending.request.uri.Authority(), pending.request.uri.PathAndQuery(),
-                                             pending.request.headers, ended);
+      const bool connect = pending.request.method == Method::kConnect;
+      const auto scheme = pending.request.uri.IsTls() ? "https" : "http";
+      encoded = http2_->SubmitRequestHeaders(
+          *stream, pending.request.method, connect ? "" : scheme, pending.request.uri.Authority(),
+          connect ? std::string_view{} : pending.request.uri.PathAndQuery(), pending.request.headers, ended);
       pending.upload_done = ended;
     } else {
       auto wire = http1_.EncodeRequest(pending.request);
@@ -404,6 +437,7 @@ class HttpClientConnection {
     return flushed;
   }
   [[nodiscard]] Result<void> Feed(std::span<const std::uint8_t> bytes) noexcept {
+    if (!pending_) return std::unexpected(Error::FromErrno(ENOMEM));
     if (flags_.test<^^ClientDriveSpec::driving>()) return std::unexpected(Error::FromRuntime(RuntimeErrorCode::kInvalidState));
     DrivingGuard guard(flags_);
     if (http2_) {
@@ -413,6 +447,7 @@ class HttpClientConnection {
     return ReadHttp1();
   }
   [[nodiscard]] Result<bool> OnEof() noexcept {
+    if (!pending_) return std::unexpected(Error::FromErrno(ENOMEM));
     if (flags_.test<^^ClientDriveSpec::driving>()) return std::unexpected(Error::FromRuntime(RuntimeErrorCode::kInvalidState));
     if (http2_ || order_count_ == 0) return false;
     DrivingGuard guard(flags_);
@@ -440,6 +475,7 @@ class HttpClientConnection {
     return http2_ ? http2_->PendingOutput() : output_.ReadableSpan();
   }
   [[nodiscard]] Result<void> ConsumeOutput(std::size_t bytes) noexcept {
+    if (!pending_) return std::unexpected(Error::FromErrno(ENOMEM));
     if (bytes > PendingOutput().size()) return std::unexpected(Error::InvalidArgument());
     if (flags_.test<^^ClientDriveSpec::driving>()) return std::unexpected(Error::FromRuntime(RuntimeErrorCode::kInvalidState));
     if (!http2_) {

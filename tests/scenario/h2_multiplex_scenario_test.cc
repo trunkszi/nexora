@@ -29,6 +29,12 @@ int main() {
   nexora::HttpServer server(nexora::HttpService::Bind<&Service::Call>(service));
   auto request = nexora::Request::Get("http://localhost/multi");
   test::Check(request.has_value());
+  auto bad = *request;
+  test::Check(bad.headers.Add("x-edge", " value").has_value());
+  for (std::size_t i = 0; i < nexora::Http2Connection::kStreamCap; ++i) {
+    test::Check(
+        !client.Submit(bad, nexora::ResponseCallback([](nexora::Result<nexora::Response>) noexcept { test::Check(false); })));
+  }
   std::vector<unsigned> order;
   for (unsigned index = 0; index < 3; ++index) {
     auto id =

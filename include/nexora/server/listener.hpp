@@ -36,7 +36,7 @@ class LoopbackListener {
     if (fd_ >= 0) static_cast<void>(::close(fd_));
   }
   [[nodiscard]] static Result<LoopbackListener> Bind(std::uint16_t port = 0) noexcept {
-    const int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    const int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
     if (fd < 0) return std::unexpected(Error::FromErrno(errno));
     LoopbackListener listener(fd);
     const int reuse = 1;

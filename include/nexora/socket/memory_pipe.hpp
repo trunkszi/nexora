@@ -6,18 +6,18 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <nexora/bytes/detail/fallible_storage.hpp>
 #include <nexora/error/runtime_error.hpp>
 #include <span>
 #include <string_view>
 #include <utility>
-#include <vector>
 
 namespace nexora {
 
 namespace detail {
 
 class SimplexRing {
-  std::vector<std::uint8_t> storage_{};
+  FallibleBuffer<std::uint8_t> storage_{};
   std::size_t head_{0};
   std::size_t tail_{0};
   std::size_t size_{0};
@@ -27,9 +27,7 @@ class SimplexRing {
   bool reset_{false};
 
  public:
-  explicit SimplexRing(std::size_t capacity = 65536) noexcept : max_capacity_(capacity == 0 ? 65536 : capacity) {
-    storage_.resize(max_capacity_, 0);
-  }
+  explicit SimplexRing(std::size_t capacity = 65536) noexcept : max_capacity_(capacity == 0 ? 65536 : capacity) {}
 
   [[nodiscard]] constexpr std::size_t ReadableBytes() const noexcept { return size_; }
   [[nodiscard]] constexpr std::size_t WritableBytes() const noexcept {
@@ -64,6 +62,9 @@ class SimplexRing {
     }
     if (data.empty()) {
       return std::size_t{0};
+    }
+    if (storage_.empty()) {
+      if (auto r = storage_.TryResize(max_capacity_); !r) return std::unexpected(r.error());
     }
     const std::size_t avail = WritableBytes();
     if (avail == 0) {
@@ -144,21 +145,14 @@ struct DuplexPipeState {
 
   explicit DuplexPipeState(std::size_t capacity) noexcept : a_to_b(capacity), b_to_a(capacity) {}
 
-  static DuplexPipeState* Allocate(std::size_t capacity) noexcept {
-    std::allocator<DuplexPipeState> alloc{};
-    DuplexPipeState* ptr = alloc.allocate(1);
-    std::construct_at(ptr, capacity);
-    return ptr;
-  }
+  static DuplexPipeState* Allocate(std::size_t capacity) noexcept { return new (std::nothrow) DuplexPipeState(capacity); }
 
   static void Release(DuplexPipeState* ptr) noexcept {
     if (ptr == nullptr) {
       return;
     }
     if (--ptr->ref_count == 0) {
-      std::destroy_at(ptr);
-      std::allocator<DuplexPipeState> alloc{};
-      alloc.deallocate(ptr, 1);
+      delete ptr;
     }
   }
 };
@@ -294,6 +288,7 @@ struct MemoryPipePair {
 
   [[nodiscard]] static Result<MemoryPipePair> Create(std::size_t capacity = 65536) noexcept {
     auto* shared = detail::DuplexPipeState::Allocate(capacity);
+    if (!shared) return std::unexpected(Error::FromErrno(ENOMEM));
     return MemoryPipePair{
         .client = MemoryPipe{shared, true},
         .server = MemoryPipe{shared, false},

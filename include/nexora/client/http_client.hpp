@@ -147,9 +147,11 @@ class HttpClient {
     for (std::size_t attempt = 0; attempt < endpoints->size(); ++attempt) {
       auto endpoint = pool_.SelectEndpoint(key, detail::SteadyNowNs());
       if (!endpoint) break;
-      const auto remaining = std::min(config_.connect_timeout_ms, detail::Remaining(deadline));
+      const auto remaining = detail::Remaining(deadline);
       if (remaining == 0) return std::unexpected(Error::Timeout());
-      auto connected = stream_->Connect(*endpoint, remaining);
+      // An unresponsive endpoint may spend only its share, so the remaining ones still get an attempt.
+      const auto share = std::max<std::uint32_t>(1, remaining / static_cast<std::uint32_t>(endpoints->size() - attempt));
+      auto connected = stream_->Connect(*endpoint, std::min(config_.connect_timeout_ms, share));
       if (connected) {
         pool_.MarkEndpointSuccess(key, *endpoint);
         failure.reset();

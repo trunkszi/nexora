@@ -3,6 +3,8 @@
 #include <fcntl.h>
 #include <openssl/bio.h>
 #include <openssl/crypto.h>
+#include <openssl/ec.h>
+#include <openssl/ec_key.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
@@ -25,6 +27,7 @@
 #include <utility>
 
 #include "nexora/error/runtime_error.hpp"
+#include "nexora/tls/detail/verify_peer.hpp"
 #include "nexora/tls/tls_types.hpp"
 
 namespace nexora::detail {
@@ -141,6 +144,8 @@ extern "C" inline int SelectAlpn(SSL* ssl, const std::uint8_t** out, std::uint8_
     return std::unexpected(ConfigError());
   }
   SSL_CTX_set_alpn_select_cb(ctx, &SelectAlpn, nullptr);
+  if (mode == VerifyMode::kPeer || mode == VerifyMode::kPeerRequired)
+    SSL_CTX_set_cert_verify_callback(ctx, &verify_detail::VerifyPeer, nullptr);
   if (mode == VerifyMode::kInsecure) {
     SSL_CTX_set_custom_verify(ctx, SSL_VERIFY_PEER, &AcceptCertificate);
   } else if (mode == VerifyMode::kPeer) {
@@ -195,60 +200,103 @@ extern "C" inline int SelectAlpn(SSL* ssl, const std::uint8_t** out, std::uint8_
   return BioPtr(BIO_new_mem_buf(pem.data(), static_cast<ossl_ssize_t>(pem.size())));
 }
 
-[[nodiscard]] inline Result<void> AddPemTrust(SSL_CTX* ctx, std::string_view pem) noexcept {
-  BioPtr bio = MemBio(pem);
-  X509_STORE* store = SSL_CTX_get_cert_store(ctx);
-  if (uarch::unlikely(!bio || store == nullptr)) {
-    ERR_clear_error();
-    return std::unexpected(ConfigError());
+inline void SkipWhitespace(std::string_view& text) noexcept {
+  text.remove_prefix(std::min(text.size(), text.find_first_not_of(" \t\r\n\v\f")));
+}
+
+// PEM readers can skip damaged blocks while searching for a matching label.
+// Allow explanatory lines only when followed by a block, and isolate each read.
+inline std::string_view TakePemBlock(std::string_view& pem) noexcept {
+  SkipWhitespace(pem);
+  while (!pem.starts_with("-----BEGIN ")) {
+    const auto nl = pem.find('\n');
+    if (nl == pem.npos) return {};
+    const auto line = pem.substr(0, nl);
+    if (line.contains("-BEGIN") || line.contains("-END") || line.contains('\0')) return {};
+    pem.remove_prefix(nl + 1);
   }
-  // Explicit PEM anchors may be a single leaf. The system bundle stays a root store.
-  if (X509_STORE_set_flags(store, X509_V_FLAG_PARTIAL_CHAIN) != 1) {
-    ERR_clear_error();
-    return std::unexpected(ConfigError());
-  }
-  int added = 0;
-  for (;;) {
+  const auto end = pem.find("-----END ");
+  if (end == pem.npos || pem.substr(1, end).contains("-----BEGIN")) return {};
+  const auto nl = pem.find('\n', end);
+  const auto block = pem.substr(0, nl == pem.npos ? pem.size() : nl + 1);
+  const auto footer = block.substr(end);
+  const auto suffix = footer.find("-----", 5);
+  if (block.contains('\0') || suffix == footer.npos || footer.find_first_not_of(" \t\r\n\v\f", suffix + 5) != footer.npos)
+    return {};
+  pem.remove_prefix(block.size());
+  SkipWhitespace(pem);
+  return block;
+}
+
+template <class Accept>
+inline bool ParseCertificates(std::string_view pem, Accept accept) noexcept {
+  do {
+    const auto block = TakePemBlock(pem);
+    if (!block.starts_with("-----BEGIN CERTIFICATE-----")) return false;
+    auto bio = MemBio(block);
+    if (!bio) return false;
     X509Ptr cert(PEM_read_bio_X509(bio.get(), nullptr, nullptr, nullptr));
-    if (!cert) break;
-    if (X509_STORE_add_cert(store, cert.get()) != 1) {
-      ERR_clear_error();
-      return std::unexpected(ConfigError());
-    }
-    ++added;
-  }
+    if (!cert || !accept(cert.get())) return false;
+  } while (!pem.empty());
+  return true;
+}
+
+[[nodiscard]] inline Result<void> ReplacePemTrust(SSL_CTX* ctx, std::string_view pem) noexcept {
   ERR_clear_error();
-  if (added == 0) return std::unexpected(ConfigError());
+  bssl::UniquePtr<X509_STORE> store(X509_STORE_new());
+  if (!store || !ParseCertificates(pem, [&](X509* cert) noexcept {
+        if (X509_STORE_add_cert(store.get(), cert) == 1) return true;
+        const auto error = ERR_peek_last_error();
+        const bool duplicate = ERR_GET_LIB(error) == ERR_LIB_X509 && ERR_GET_REASON(error) == X509_R_CERT_ALREADY_IN_HASH_TABLE;
+        ERR_clear_error();
+        return duplicate;
+      })) {
+    ERR_clear_error();
+    return std::unexpected(ConfigError());
+  }
+  SSL_CTX_set_cert_store(ctx, store.release());
   return {};
 }
 
+inline PkeyPtr ParsePrivateKey(std::string_view pem) noexcept {
+  auto block = TakePemBlock(pem);
+  bssl::UniquePtr<EC_GROUP> group;
+  if (block.starts_with("-----BEGIN EC PARAMETERS-----")) {
+    auto parameters = MemBio(block);
+    if (!parameters) return {};
+    group.reset(PEM_read_bio_ECPKParameters(parameters.get(), nullptr, nullptr, nullptr));
+    if (!group) return {};
+    block = TakePemBlock(pem);
+  }
+  if (!pem.empty() ||
+      (!block.starts_with("-----BEGIN PRIVATE KEY-----") && !block.starts_with("-----BEGIN RSA PRIVATE KEY-----") &&
+       !block.starts_with("-----BEGIN EC PRIVATE KEY-----")))
+    return {};
+  auto bio = MemBio(block);
+  if (!bio) return {};
+  PkeyPtr key(PEM_read_bio_PrivateKey(bio.get(), nullptr, [](char*, int, int, void*) { return -1; }, nullptr));
+  if (group) {
+    auto* ec = key ? EVP_PKEY_get0_EC_KEY(key.get()) : nullptr;
+    if (!ec || EC_GROUP_cmp(group.get(), EC_KEY_get0_group(ec), nullptr) != 0) return {};
+  }
+  return key;
+}
+
 [[nodiscard]] inline Result<void> UsePemIdentity(SSL_CTX* ctx, std::string_view cert_pem, std::string_view key_pem) noexcept {
-  BioPtr cert_bio = MemBio(cert_pem);
-  BioPtr key_bio = MemBio(key_pem);
-  if (uarch::unlikely(!cert_bio || !key_bio)) {
+  auto key = ParsePrivateKey(key_pem);
+  bssl::UniquePtr<STACK_OF(X509)> chain(sk_X509_new_null());
+  if (!key || !chain || !ParseCertificates(cert_pem, [&](X509* cert) noexcept {
+        if (!sk_X509_push(chain.get(), cert)) return false;
+        X509_up_ref(cert);
+        return true;
+      })) {
     ERR_clear_error();
     return std::unexpected(ConfigError());
   }
-  X509Ptr leaf(PEM_read_bio_X509(cert_bio.get(), nullptr, nullptr, nullptr));
-  if (!leaf) {
-    ERR_clear_error();
-    return std::unexpected(ConfigError());
-  }
-  if (SSL_CTX_use_certificate(ctx, leaf.get()) != 1) {
-    ERR_clear_error();
-    return std::unexpected(ConfigError());
-  }
-  for (;;) {
-    X509Ptr extra(PEM_read_bio_X509(cert_bio.get(), nullptr, nullptr, nullptr));
-    if (!extra) break;
-    if (SSL_CTX_add1_chain_cert(ctx, extra.get()) != 1) {
-      ERR_clear_error();
-      return std::unexpected(ConfigError());
-    }
-  }
-  ERR_clear_error();
-  PkeyPtr key(PEM_read_bio_PrivateKey(key_bio.get(), nullptr, nullptr, nullptr));
-  if (!key || SSL_CTX_use_PrivateKey(ctx, key.get()) != 1 || SSL_CTX_check_private_key(ctx) != 1) {
+  X509Ptr leaf(sk_X509_shift(chain.get()));
+  if (!leaf || X509_check_private_key(leaf.get(), key.get()) != 1 || SSL_CTX_use_certificate(ctx, leaf.get()) != 1 ||
+      SSL_CTX_set1_chain(ctx, chain.get()) != 1 || SSL_CTX_use_PrivateKey(ctx, key.get()) != 1 ||
+      SSL_CTX_check_private_key(ctx) != 1) {
     ERR_clear_error();
     return std::unexpected(ConfigError());
   }

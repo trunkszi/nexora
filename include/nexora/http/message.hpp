@@ -246,7 +246,9 @@ struct Request {
   }
 
   [[nodiscard]] static Result<Request> Post(std::string_view raw_uri, std::string_view payload) noexcept {
-    return Build(Method::kPost, raw_uri, Bytes::CopyFromString(payload));
+    auto bytes = Bytes::TryCopyFromString(payload);
+    if (!bytes) return std::unexpected(bytes.error());
+    return Build(Method::kPost, raw_uri, std::move(*bytes));
   }
 
   [[nodiscard]] static Request Post(Uri u, Bytes payload) noexcept {

@@ -1,3 +1,8 @@
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <nexora/server/listener.hpp>
@@ -61,6 +66,119 @@ void QuarantineThenConnect() noexcept {
   test::Check(restored.has_value() && restored->Port() == port);
   auto recovered = client.Connect(*uri, 1000);
   test::Check(recovered.has_value());
+}
+
+struct LoopbackSocket {
+  int fd{-1};
+  std::uint16_t port{0};
+  LoopbackSocket(int type, std::uint32_t address, std::uint16_t bind_port) noexcept
+      : fd(::socket(AF_INET, type | SOCK_CLOEXEC, 0)) {
+    test::Check(fd >= 0);
+    ::sockaddr_in local{.sin_family = AF_INET, .sin_port = htons(bind_port), .sin_addr = {htonl(address)}, .sin_zero = {}};
+    ::socklen_t size = sizeof(local);
+    test::Check(::bind(fd, reinterpret_cast<const ::sockaddr*>(&local), size) == 0);
+    test::Check(::getsockname(fd, reinterpret_cast<::sockaddr*>(&local), &size) == 0);
+    port = ntohs(local.sin_port);
+  }
+  LoopbackSocket(const LoopbackSocket&) = delete;
+  LoopbackSocket& operator=(const LoopbackSocket&) = delete;
+  ~LoopbackSocket() { static_cast<void>(::close(fd)); }
+};
+
+// A lookup that times out must take its c-ares poll and timer operations with it.
+void TimedOutLookupLeavesRingIdle() noexcept {
+  const LoopbackSocket silent_server(SOCK_DGRAM, INADDR_LOOPBACK, 0);
+  auto ring = uring::Proactor::Create();
+  test::Check(ring.has_value());
+  cares::ChannelOptions options{};
+  const auto address = cares::IpAddress::FromV4HostOrder(INADDR_LOOPBACK);
+  test::Check(options.AddServer({.ip = address, .port = silent_server.port}).has_value());
+  auto resolver = cares::Resolver<>::Create(*ring, options);
+  test::Check(resolver.has_value());
+  const auto route = nexora::detail::PrivateRingRoute();
+  const auto endpoints =
+      nexora::detail::ResolveEndpoints(*ring, *resolver, "silent.test", 80, nexora::detail::After(30), route);
+  test::Check(!endpoints && endpoints.error() == nexora::Error::Timeout());
+  test::Check(ring->InFlight() == 0);
+
+  // An answer without addresses is a lookup failure, not an empty success.
+  nexora::detail::EndpointResolution empty(*resolver, route);
+  empty.OnResult(cares::EndpointList{});
+  test::Check(empty.result.has_value() && !*empty.result);
+}
+
+struct LookupStarter {
+  static constexpr std::uint8_t kSubsystemId = 9;
+  cares::Resolver<>& resolver;
+  bool started{false};
+  int finished{0};
+  [[nodiscard]] static bool CanRoute(std::uint8_t id) noexcept { return id == kSubsystemId || id == cares::kPollSubsystemId; }
+  void OnResult(cares::Result<cares::EndpointList>) noexcept { ++finished; }
+  [[nodiscard]] uring::Result<void> DispatchBatch(std::span<const uring::Delivery> deliveries) noexcept {
+    for (const auto& delivery : deliveries) {
+      if (uring::Subsystem(delivery.completion.token) == kSubsystemId)
+        started = resolver.SubmitEndpoints("second.test", 80, cares::EndpointsCallback::bind<&LookupStarter::OnResult>(*this))
+                      .has_value();
+      else
+        resolver.OnCompletions(std::span(&delivery, 1));
+    }
+    return {};
+  }
+};
+
+// A timed-out lookup must not cancel one that a dispatched route started on the same resolver during the wait.
+void TimedOutLookupSparesLaterLookup() noexcept {
+  const LoopbackSocket silent_server(SOCK_DGRAM, INADDR_LOOPBACK, 0);
+  auto ring = uring::Proactor::Create();
+  test::Check(ring.has_value());
+  cares::ChannelOptions options{};
+  static_cast<void>(options.WithTimeoutMs(300).WithTries(1));
+  const auto address = cares::IpAddress::FromV4HostOrder(INADDR_LOOPBACK);
+  test::Check(options.AddServer({.ip = address, .port = silent_server.port}).has_value());
+  auto resolver = cares::Resolver<>::Create(*ring, options);
+  test::Check(resolver.has_value());
+  LookupStarter starter{*resolver};
+  test::Check(ring->Arm(LookupStarter::kSubsystemId, uring::ops::PrepareNop()).has_value());
+  const auto endpoints = nexora::detail::ResolveEndpoints(*ring, *resolver, "first.test", 80, nexora::detail::After(60),
+                                                          nexora::CompletionRoute::Bind(starter));
+  test::Check(!endpoints && endpoints.error() == nexora::Error::Timeout());
+  test::Check(starter.started && starter.finished == 0);
+  const auto deadline = nexora::detail::After(5000);
+  while ((starter.finished == 0 || ring->InFlight() != 0) && nexora::detail::Remaining(deadline) != 0) {
+    resolver->StepDriver();
+    static_cast<void>(ring->WaitCompletions(1, std::chrono::milliseconds(5), starter));
+  }
+  test::Check(starter.finished == 1 && ring->InFlight() == 0);
+}
+
+// A blackholed first address may not spend the whole deadline.
+void SilentEndpointLeavesBudgetForNext() noexcept {
+  constexpr std::uint32_t second_address = INADDR_LOOPBACK + 1;
+  const LoopbackSocket silent(SOCK_STREAM, INADDR_LOOPBACK, 0);
+  const LoopbackSocket serving(SOCK_STREAM, second_address, silent.port);
+  test::Check(::listen(silent.fd, 0) == 0 && ::listen(serving.fd, 4) == 0);
+  // Fill the accept queue so that further SYNs to the first address are dropped.
+  const ::sockaddr_in target{
+      .sin_family = AF_INET, .sin_port = htons(silent.port), .sin_addr = {htonl(INADDR_LOOPBACK)}, .sin_zero = {}};
+  std::array<int, 4> fillers{};
+  for (auto& fd : fillers) {
+    fd = ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+    test::Check(fd >= 0);
+    static_cast<void>(::connect(fd, reinterpret_cast<const ::sockaddr*>(&target), sizeof(target)));
+  }
+
+  auto ring = uring::Proactor::Create();
+  test::Check(ring.has_value());
+  auto resolver = cares::Resolver<>::FromSystem(*ring);
+  test::Check(resolver.has_value());
+  for (const auto address : {std::uint32_t{INADDR_LOOPBACK}, second_address})
+    test::Check(resolver->InsertStaticHost("pair.test", cares::IpAddress::FromV4HostOrder(address)).has_value());
+  nexora::HttpClient client(*ring, *resolver, nexora::ClientConfig{.prefer_http2 = false, .enable_tls = false},
+                            nexora::detail::PrivateRingRoute());
+  auto uri = nexora::Uri::Parse("http://pair.test:" + std::to_string(silent.port) + "/");
+  test::Check(uri.has_value());
+  test::Check(client.Connect(*uri, 800).has_value());
+  for (const int fd : fillers) static_cast<void>(::close(fd));
 }
 
 void BadTrailersStayLocal() noexcept {
@@ -358,6 +476,9 @@ int main() {
 
   Http2FlowControlBytes();
   QuarantineThenConnect();
+  TimedOutLookupLeavesRingIdle();
+  TimedOutLookupSparesLaterLookup();
+  SilentEndpointLeavesBudgetForNext();
   BadTrailersStayLocal();
   CloseDelimitedHttp1CompletesOnEof();
   TruncatedHttp1EofReturnsClosed();

@@ -121,7 +121,7 @@ int CrossHostRedirectResetsSni() noexcept {
   if (!origin_tls || !dest_tls || !client_tls) return 41;
   constexpr std::array alpn{nexora::AlpnProtocol::kHttp11};
   if (!origin_tls->SetAlpn(alpn) || !dest_tls->SetAlpn(alpn) || !client_tls->SetAlpn(alpn)) return 42;
-  if (!client_tls->SetCaCertPem(origin_id.cert) || !client_tls->SetCaCertPem(dest_id.cert)) return 43;
+  if (!client_tls->SetCaCertPem(origin_id.cert + "\n" + dest_id.cert)) return 43;
 
   auto dest_listener = nexora::LoopbackListener::Bind();
   if (!dest_listener) return 44;

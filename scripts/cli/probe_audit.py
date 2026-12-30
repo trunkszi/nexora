@@ -82,12 +82,32 @@ def _indirect_call(instruction: str) -> bool:
     return bool(re.match(r"callq?\s+(?:r[a-z0-9]+\b|.*\[)", instruction))
 
 
+def _leaf_path(instructions: list[str]) -> list[str]:
+    # A terminal abort can need one alignment slot even in a register-only leaf.
+    for index in reversed(range(len(instructions))):
+        if instructions[index] not in {"ret", "retq"}:
+            continue
+        tail = instructions[index + 1 :]
+        if not tail or not re.fullmatch(r"callq?\s+abort", tail[-1]):
+            break
+        if len(tail) == 1 or (
+            len(tail) == 2
+            and re.fullmatch(
+                r"push\s+r(?:[abcd]x|[sd]i|[bs]p|[89]|1[0-5])|sub\s+rsp,\s*(?:0x)?8",
+                tail[0],
+            )
+        ):
+            return instructions[: index + 1]
+        break
+    return instructions
+
+
 def audit_abi(functions: dict[str, list[str]], out, obj: str) -> None:
     rows = []
     for name, instructions in functions.items():
         if name not in ABI_LEAF_PROBES:
             continue
-        for instruction in instructions:
+        for instruction in _leaf_path(instructions):
             if re.search(
                 r"\b(?:push|pop)\b|\b(?:sub|add|and|mov|lea)\s+(?:rsp|rbp)\b|\[[^\]]*\b(?:rsp|rbp)\b",
                 instruction,

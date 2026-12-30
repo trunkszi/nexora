@@ -1,10 +1,12 @@
 #pragma once
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <new>
 #include <nexora/error/runtime_error.hpp>
 #include <nexora/http1/http1_codec.hpp>
 #include <nexora/http2/connection.hpp>
@@ -41,7 +43,7 @@ class HttpServer {
     std::uint32_t unreplenished{0};
     Version version{Version::kHttp11};
     Method method{Method::kGet};
-    std::string target{};
+    HeaderText<128, 65535> target{};
     std::optional<Request> request{};
     std::size_t received{0};
     std::optional<ServerRequestHandle> handle{};
@@ -57,11 +59,12 @@ class HttpServer {
   std::unique_ptr<Http2Connection> http2_{};
   std::optional<WebSocketServerSession> websocket_{};
   cares::Delegate<Result<void>(std::string_view, WebSocketServerSession&, WebSocketMessage)> ws_handler_{};
-  std::string websocket_path_{};
+  HeaderText<128, 65535> websocket_path_{};
   cares::Delegate<bool(std::string_view)> ws_route_{};
+  std::array<std::uint8_t, 32768> read_buffer_{};
   BytesMut<65536> input_{};
   BytesMut<65536> output_{};
-  std::unique_ptr<std::array<Work, 64>> work_{std::make_unique<std::array<Work, 64>>()};
+  std::unique_ptr<std::array<Work, 64>> work_{new (std::nothrow) std::array<Work, 64>{}};
   uarch::Bitmap64 occupied_{};
   std::array<std::uint32_t, 64> order_{};
   std::uint32_t order_head_{0};
@@ -82,7 +85,7 @@ class HttpServer {
   [[nodiscard]] std::unique_ptr<Http2Connection> MakeHttp2() const noexcept {
     Http2Limits limits{};
     limits.max_coalesced_body_bytes = std::max<std::size_t>(262144uz, config_.max_body_size);
-    return std::make_unique<Http2Connection>(Http2Role::kServer, config_.http2, limits);
+    return std::unique_ptr<Http2Connection>(new (std::nothrow) Http2Connection(Http2Role::kServer, config_.http2, limits));
   }
   [[nodiscard]] std::optional<std::uint32_t> FindStream(std::uint32_t stream) const noexcept {
     auto bits = occupied_;
@@ -139,6 +142,43 @@ class HttpServer {
     work.request.reset();
     return service_.Call(context, std::move(request), std::move(*responder));
   }
+  [[nodiscard]] Result<void> UpgradeWebSocket(const Request& request, const bool& destroyed) noexcept {
+    if (order_count_ != 0) return std::unexpected(Error::FromRuntime(RuntimeErrorCode::kInvalidState));
+    const auto target = request.uri.PathAndQuery();
+    if (auto r = websocket_path_.TryAssign(target.substr(0, target.find('?'))); !r) return r;
+    bool allowed = static_cast<bool>(ws_handler_);
+    if (allowed && ws_route_) {
+      allowed = ws_route_(websocket_path_);
+      if (IsClosed(destroyed)) return std::unexpected(Error::FromRuntime(RuntimeErrorCode::kConnectionClosed));
+    }
+    if (!allowed) {
+      auto rejected = Response::WithStatus(StatusCode{404});
+      if (auto set = rejected.headers.Set("connection", "close"); !set) return set;
+      flags_ =
+          flags_.with<^^detail::ServerDriveSpec::stop_reading>(true).with<^^detail::ServerDriveSpec::close_when_flushed>(true);
+      auto encoded = http1_.EncodeResponse(rejected);
+      if (!encoded) return std::unexpected(encoded.error());
+      return output_.Append(encoded->ReadableSpan());
+    }
+    auto accepted = websocket_.emplace().AcceptUpgrade(request);
+    if (!accepted) {
+      websocket_.reset();
+      return std::unexpected(accepted.error());
+    }
+    auto encoded = http1_.EncodeResponse(*accepted);
+    if (!encoded) {
+      websocket_.reset();
+      return std::unexpected(encoded.error());
+    }
+    if (auto appended = output_.Append(encoded->ReadableSpan()); !appended) {
+      websocket_.reset();
+      return appended;
+    }
+    protocol_ = Protocol::kWebSocket;
+    auto fed = websocket_->Feed(input_.ReadableSpan());
+    if (fed) input_.Clear();
+    return fed;
+  }
   [[nodiscard]] Result<void> ReadHttp1(const bool& destroyed) noexcept {
     while (!flags_.test<^^detail::ServerDriveSpec::stop_reading>() && occupied_.count() < config_.max_inflight &&
            !input_.Empty()) {
@@ -149,55 +189,34 @@ class HttpServer {
         break;
       }
       input_.Consume((**decoded).consumed);
-      Request request = std::move((**decoded).message);
+      auto& request = (**decoded).message;
       if (request.body.Size() > config_.max_body_size) return std::unexpected(Error::BufferOverflow());
       if ((**decoded).keep_alive == Http1KeepAlive::kUpgrade) {
-        if (order_count_ != 0) return std::unexpected(Error::FromRuntime(RuntimeErrorCode::kInvalidState));
-        const auto target = request.uri.PathAndQuery();
-        websocket_path_ = target.substr(0, target.find('?'));
-        bool allowed = static_cast<bool>(ws_handler_);
-        if (allowed && ws_route_) {
-          allowed = ws_route_(websocket_path_);
-          if (IsClosed(destroyed)) return std::unexpected(Error::FromRuntime(RuntimeErrorCode::kConnectionClosed));
-        }
-        if (!allowed) {
-          auto rejected = Response::WithStatus(StatusCode{404});
-          if (auto set = rejected.headers.Set("connection", "close"); !set) return set;
-          flags_ =
-              flags_.with<^^detail::ServerDriveSpec::stop_reading>(true).with<^^detail::ServerDriveSpec::close_when_flushed>(
-                  true);
-          auto encoded = http1_.EncodeResponse(rejected);
-          if (!encoded) return std::unexpected(encoded.error());
-          return output_.Append(encoded->ReadableSpan());
-        }
-        WebSocketServerSession candidate;
-        auto accepted = candidate.AcceptUpgrade(request);
-        if (!accepted) return std::unexpected(accepted.error());
-        auto encoded = http1_.EncodeResponse(*accepted);
-        if (!encoded) return std::unexpected(encoded.error());
-        if (auto appended = output_.Append(encoded->ReadableSpan()); !appended) return appended;
-        websocket_.emplace(std::move(candidate));
-        protocol_ = Protocol::kWebSocket;
-        auto fed = websocket_->Feed(input_.ReadableSpan());
-        if (fed) input_.Clear();
-        return fed;
+        return UpgradeWebSocket(request, destroyed);
       }
       auto slot = Allocate(0);
       if (!slot) return std::unexpected(slot.error());
       auto& work = (*work_)[*slot];
       const bool closing = (**decoded).keep_alive == Http1KeepAlive::kClose;
       work.flags = work.flags.with<^^detail::ServerWorkSpec::close_after>(closing);
-      flags_ = flags_.with<^^detail::ServerDriveSpec::stop_reading>(closing);
+      flags_ = flags_.with<^^detail::ServerDriveSpec::stop_reading>(closing || request.method == Method::kConnect);
       work.version = request.version;
       work.method = request.method;
-      work.target = request.uri.PathAndQuery();
+      if (auto r = work.target.TryAssign(request.uri.PathAndQuery()); !r) {
+        Release(*slot);
+        return r;
+      }
       work.request.emplace(std::move(request));
       const auto tail = uarch::arithmetic::divisor_u32<64>().rem(order_head_ + order_count_);
       order_[tail] = *slot;
       ++order_count_;
       const auto dispatched = Dispatch(*slot);
       if (IsClosed(destroyed)) return std::unexpected(Error::FromRuntime(RuntimeErrorCode::kConnectionClosed));
-      if (!dispatched) return dispatched;
+      if (!dispatched) {
+        // Abandoning the one-shot responder queues a fallback before Call returns.
+        if (auto flushed = FlushReplies(); !flushed) return flushed;
+        return dispatched;
+      }
     }
     return {};
   }
@@ -206,6 +225,7 @@ class HttpServer {
       if (event->kind == Http2Event::Kind::kHeaders) {
         auto request = detail::BuildValidatedHttp2Request(*event);
         if (!request) {
+          if (request.error() != Error::FromProto(ProtoErrorCode::kHttp2ProtocolError)) return std::unexpected(request.error());
           ResetStream(event->stream_id, Http2ErrorCode::kProtocolError);
           continue;
         }
@@ -214,7 +234,10 @@ class HttpServer {
           ResetStream(event->stream_id, Http2ErrorCode::kRefusedStream);
           continue;
         }
-        (*work_)[*slot].target = event->path;
+        if (auto r = (*work_)[*slot].target.TryAssign(event->path); !r) {
+          Release(*slot);
+          return r;
+        }
         (*work_)[*slot].method = event->method;
         (*work_)[*slot].version = Version::kHttp2;
         (*work_)[*slot].request.emplace(std::move(*request));
@@ -223,7 +246,7 @@ class HttpServer {
           auto& work = (*work_)[*slot];
           if (event->data.size() > config_.max_body_size - work.received) {
             Release(*slot);
-            ResetStream(event->stream_id, Http2ErrorCode::kRefusedStream);
+            ResetStream(event->stream_id, Http2ErrorCode::kCancel);
             ReplenishWindows(true);
             continue;
           }
@@ -246,11 +269,16 @@ class HttpServer {
         if (!slot || !(*work_)[*slot].request) continue;
         if (event->data.size() > config_.max_body_size) {
           Release(*slot);
-          ResetStream(event->stream_id, Http2ErrorCode::kRefusedStream);
+          ResetStream(event->stream_id, Http2ErrorCode::kCancel);
           ReplenishWindows(true);
           continue;
         }
-        (*work_)[*slot].request->body = Bytes::CopyFromSlice(event->data);
+        auto copy = Bytes::TryCopyFromSlice(event->data);
+        if (!copy) {
+          Release(*slot);
+          return std::unexpected(copy.error());
+        }
+        (*work_)[*slot].request->body = std::move(*copy);
         const auto dispatched = Dispatch(*slot);
         if (IsClosed(destroyed)) return std::unexpected(Error::FromRuntime(RuntimeErrorCode::kConnectionClosed));
         if (!dispatched) {
@@ -280,12 +308,16 @@ class HttpServer {
         auto& work = (*work_)[slot];
         if (!work.reply) break;
         auto& resp = work.reply->response;
+        // A one-shot response cannot leave the client waiting for a final status.
+        if (resp.status.IsInformational() && resp.status.AsU16() != StatusCode::kSwitchingProtocols)
+          resp = Response::WithStatus(StatusCode{500});
         if (resp.version != Version::kHttp10) resp.version = work.version;
         const bool handler_close =
             detail::HasHeaderTokenIgnoreCase(resp.headers, "connection", "close") ||
             (resp.version == Version::kHttp10 && !detail::HasHeaderTokenIgnoreCase(resp.headers, "connection", "keep-alive"));
-        const bool closing = work.flags.test<^^detail::ServerWorkSpec::close_after>() || handler_close;
-        if (closing && !resp.headers.Get("connection")) {
+        const bool closing =
+            work.flags.test<^^detail::ServerWorkSpec::close_after>() || handler_close || work.method == Method::kConnect;
+        if (closing) {
           if (auto set = resp.headers.Set("connection", "close"); !set) return set;
         }
         auto encoded = http1_.EncodeResponse(resp, work.method);
@@ -296,10 +328,12 @@ class HttpServer {
               flags_.with<^^detail::ServerDriveSpec::stop_reading>(true).with<^^detail::ServerDriveSpec::close_when_flushed>(
                   true);
         }
-        Release(slot);
-        order_head_ = uarch::arithmetic::divisor_u32<64>().rem(order_head_ + 1);
-        --order_count_;
-        if (closing) break;
+        // Once the wire closes, no later pipelined responder can publish.
+        do {
+          Release(order_[order_head_]);
+          order_head_ = uarch::arithmetic::divisor_u32<64>().rem(order_head_ + 1);
+          --order_count_;
+        } while (closing && order_count_ != 0);
       }
     } else if (protocol_ == Protocol::kHttp2) {
       ReplenishWindows();
@@ -309,7 +343,8 @@ class HttpServer {
         if (!work.reply) continue;
         auto& response = work.reply->response;
         const auto status_code = response.status.AsU16();
-        if (status_code < 200 && status_code != 101) {
+        // HTTP/2 forbids 101 and a one-shot responder cannot finish with an interim status.
+        if (status_code < 200) {
           const auto sid = work.stream;
           Release(*slot);
           ResetStream(sid, Http2ErrorCode::kInternalError);
@@ -321,6 +356,7 @@ class HttpServer {
           const bool ended = body.empty() && response.trailers.Empty();
           auto headers = http2_->SubmitResponseHeaders(work.stream, response.status, response.headers, ended);
           if (!headers) {
+            if (headers.error().SysErrno() == ENOMEM) return std::unexpected(headers.error());
             if (!HandleH2SubmitError(*slot, headers.error())) break;
             continue;
           }
@@ -333,6 +369,7 @@ class HttpServer {
         while (work.sent < body.size()) {
           auto sent = http2_->SubmitData(work.stream, body.subspan(work.sent), response.trailers.Empty());
           if (!sent) {
+            if (sent.error().SysErrno() == ENOMEM) return std::unexpected(sent.error());
             if (!HandleH2SubmitError(*slot, sent.error())) return {};
             break;
           }
@@ -343,6 +380,7 @@ class HttpServer {
         if (!response.trailers.Empty()) {
           auto trailers = http2_->SubmitTrailers(work.stream, response.trailers);
           if (!trailers) {
+            if (trailers.error().SysErrno() == ENOMEM) return std::unexpected(trailers.error());
             if (!HandleH2SubmitError(*slot, trailers.error())) break;
             continue;
           }
@@ -365,9 +403,10 @@ class HttpServer {
     while (!PendingOutput().empty()) {
       const auto out = PendingOutput();
       if (!transport.WriteAll(out, detail::Remaining(deadline))) break;
-      if (!output_.Empty())
+      if (!output_.Empty()) {
         output_.Consume(out.size());
-      else if (protocol_ == Protocol::kHttp2 && http2_)
+        if (protocol_ == Protocol::kHttp1 && !FlushReplies()) break;
+      } else if (protocol_ == Protocol::kHttp2 && http2_)
         http2_->ConsumeOutput(out.size());
       else if (protocol_ == Protocol::kWebSocket && websocket_) {
         if (!websocket_->ConsumeOutput(out.size())) break;
@@ -400,6 +439,7 @@ class HttpServer {
   void SetDefaultScheme(Scheme scheme) noexcept { default_scheme_ = scheme; }
   [[nodiscard]] Scheme DefaultScheme() const noexcept { return default_scheme_; }
   [[nodiscard]] Result<void> SetNegotiatedAlpn(AlpnProtocol alpn) noexcept {
+    if (!work_) return std::unexpected(Error::FromErrno(ENOMEM));
     if (protocol_ != Protocol::kSniff || !input_.Empty())
       return std::unexpected(Error::FromRuntime(RuntimeErrorCode::kInvalidState));
     if (alpn == AlpnProtocol::kHttp11)
@@ -407,6 +447,7 @@ class HttpServer {
     else if (alpn == AlpnProtocol::kHttp2) {
       if (!config_.allow_http2) return std::unexpected(Error::FromProto(ProtoErrorCode::kHttp2ProtocolError));
       http2_ = MakeHttp2();
+      if (!http2_) return std::unexpected(Error::FromErrno(ENOMEM));
       if (auto initiated = http2_->InitiateHandshake(); !initiated) return initiated;
       protocol_ = Protocol::kHttp2;
     }
@@ -421,6 +462,7 @@ class HttpServer {
       ws_route_ = decltype(ws_route_)::template bind<&Adapter::HasWebSocketRoute>(adapter);
   }
   [[nodiscard]] Result<void> Feed(std::span<const std::uint8_t> bytes) noexcept {
+    if (!work_) return std::unexpected(Error::FromErrno(ENOMEM));
     if (protocol_ == Protocol::kClosed) return std::unexpected(Error::FromRuntime(RuntimeErrorCode::kConnectionClosed));
     if (protocol_ == Protocol::kWebSocket) {
       if (auto fed = websocket_->Feed(bytes); !fed) return fed;
@@ -440,6 +482,7 @@ class HttpServer {
     return FlushReplies();
   }
   [[nodiscard]] Result<void> PumpImpl(std::span<const std::uint8_t> h2_incoming) noexcept {
+    if (!work_) return std::unexpected(Error::FromErrno(ENOMEM));
     if (config_.max_inflight == 0 || config_.max_inflight > 64) return std::unexpected(Error::InvalidArgument());
     if (protocol_ == Protocol::kClosed) return std::unexpected(Error::FromRuntime(RuntimeErrorCode::kConnectionClosed));
     if (flags_.test<^^detail::ServerDriveSpec::driving>())
@@ -453,18 +496,15 @@ class HttpServer {
           std::equal(bytes.begin(), bytes.begin() + static_cast<std::ptrdiff_t>(prefix), kHttp2ClientPreface.begin());
       if (h2_prefix && bytes.size() < kHttp2ClientPreface.size()) return {};
       if (h2_prefix) {
-        if (!config_.allow_http2) return std::unexpected(Error::FromProto(ProtoErrorCode::kHttp2ProtocolError));
+        if (default_scheme_ == Scheme::kHttps || !config_.allow_http2)
+          return std::unexpected(Error::FromProto(ProtoErrorCode::kHttp2ProtocolError));
         http2_ = MakeHttp2();
+        if (!http2_) return std::unexpected(Error::FromErrno(ENOMEM));
         if (auto handshake = http2_->InitiateHandshake(); !handshake) return handshake;
-        std::array<std::uint8_t, 65536> initial{};
-        const std::size_t n = bytes.size();
-        std::memcpy(initial.data(), bytes.data(), n);
-        input_.Clear();
+        // DrainIngress consumes the already staged preface before new input.
         protocol_ = Protocol::kHttp2;
-        return http2_->DrainIngress(input_, std::span<const std::uint8_t>(initial.data(), n),
-                                    [this, &destroyed = life.destroyed]() noexcept { return StepHttp2(destroyed); });
-      }
-      protocol_ = Protocol::kHttp1;
+      } else
+        protocol_ = Protocol::kHttp1;
     }
     if (protocol_ == Protocol::kHttp2) {
       return http2_->DrainIngress(input_, h2_incoming,
@@ -495,6 +535,7 @@ class HttpServer {
     return {};
   }
   [[nodiscard]] Result<void> ConsumeOutput(std::size_t bytes) noexcept {
+    if (!work_) return std::unexpected(Error::FromErrno(ENOMEM));
     if (bytes > PendingOutput().size()) return std::unexpected(Error::InvalidArgument());
     if (!output_.Empty())
       output_.Consume(bytes);
@@ -508,6 +549,7 @@ class HttpServer {
   [[nodiscard]] WebSocketServerSession* WebSocket() noexcept { return websocket_ ? &*websocket_ : nullptr; }
   template <typename Transport>
   [[nodiscard]] Result<void> ServeOnce(Transport& transport, std::uint32_t timeout_ms = 2000) noexcept {
+    if (!work_) return std::unexpected(Error::FromErrno(ENOMEM));
     detail::ServerLifetimeGuard life(destroyed_flag_);
     const auto deadline = detail::After(timeout_ms);
     if (auto pumped = Pump(); !pumped) {
@@ -520,11 +562,10 @@ class HttpServer {
     if (flags_.test<^^detail::ServerDriveSpec::close_when_flushed>())
       return std::unexpected(Error::FromRuntime(RuntimeErrorCode::kConnectionClosed));
     if (*wrote) return {};
-    std::array<std::uint8_t, 32768> bytes{};
-    auto read = transport.ReadSome(bytes, detail::Remaining(deadline));
+    auto read = transport.ReadSome(read_buffer_, detail::Remaining(deadline));
     if (!read) return std::unexpected(read.error());
     if (*read == 0) return std::unexpected(Error::FromRuntime(RuntimeErrorCode::kConnectionClosed));
-    if (auto fed = Feed(std::span(bytes).first(*read)); !fed) {
+    if (auto fed = Feed(std::span(read_buffer_).first(*read)); !fed) {
       if (!IsClosed(life.destroyed)) DrainBrokenOutput(transport, deadline);
       return fed;
     }
@@ -545,7 +586,9 @@ class HttpServer {
     if (!proactor) return std::unexpected(Error::UringFailed(static_cast<std::int32_t>(std::to_underlying(proactor.error()))));
     Result<void> outcome{};
     {
-      SecureStream stream(*proactor);
+      std::unique_ptr<SecureStream> connection(new (std::nothrow) SecureStream(*proactor));
+      if (!connection) return std::unexpected(Error::FromErrno(ENOMEM));
+      auto& stream = *connection;
       if (auto accepted = stream.Accept(listener.RawFd(), timeout_ms); !accepted)
         outcome = accepted;
       else {

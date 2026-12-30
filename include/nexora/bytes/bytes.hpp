@@ -8,6 +8,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <functional>
+#include <nexora/bytes/detail/fallible_storage.hpp>
 #include <nexora/bytes/scan.hpp>
 #include <nexora/error/runtime_error.hpp>
 #include <span>
@@ -160,26 +162,38 @@ class Bytes {
     return Bytes(std::span<const std::uint8_t>{ptr, sv.size()});
   }
 
-  [[nodiscard]] static constexpr Bytes FromVector(std::vector<std::uint8_t> vec) noexcept {
+  [[nodiscard]] static constexpr Result<Bytes> TryCopyFromSlice(std::span<const std::uint8_t> src) noexcept {
     Bytes out;
-    out.owned_ = std::move(vec);
+    if (auto r = out.owned_.TryAssign(src); !r) return std::unexpected(r.error());
     out.is_owned_ = true;
-    out.data_ = std::span<const std::uint8_t>(out.owned_.data(), out.owned_.size());
+    out.data_ = out.owned_;
     return out;
   }
-
-  [[nodiscard]] static constexpr Bytes CopyFromSlice(std::span<const std::uint8_t> slice) {
-    return FromVector(std::vector<std::uint8_t>(slice.begin(), slice.end()));
-  }
-
-  [[nodiscard]] static constexpr Bytes CopyFromString(std::string_view sv) {
-    std::vector<std::uint8_t> vec(sv.size());
-    for (std::size_t i = 0uz; i < sv.size(); ++i) {
-      vec[i] = static_cast<std::uint8_t>(sv[i]);
+  [[nodiscard]] static constexpr Result<Bytes> TryCopyFromString(std::string_view sv) noexcept {
+    if consteval {
+      Bytes out;
+      if (auto r = out.owned_.TryResize(sv.size()); !r) return std::unexpected(r.error());
+      for (std::size_t i = 0; i < sv.size(); ++i) out.owned_.data()[i] = static_cast<std::uint8_t>(sv[i]);
+      out.is_owned_ = true;
+      out.data_ = out.owned_;
+      return out;
+    } else {
+      return TryCopyFromSlice(FromString(sv).Span());
     }
-    return FromVector(std::move(vec));
   }
-
+  [[nodiscard]] constexpr Result<Bytes> TryClone() const noexcept { return TryCopyFromSlice(data_); }
+  // Legacy copies abort on exhaustion. Use Try* to recover from ENOMEM.
+  [[nodiscard]] static constexpr Bytes FromVector(std::vector<std::uint8_t> vec) noexcept { return CopyFromSlice(vec); }
+  [[nodiscard]] static constexpr Bytes CopyFromSlice(std::span<const std::uint8_t> src) {
+    auto r = TryCopyFromSlice(src);
+    if (!r) std::abort();
+    return std::move(*r);
+  }
+  [[nodiscard]] static constexpr Bytes CopyFromString(std::string_view sv) {
+    auto r = TryCopyFromString(sv);
+    if (!r) std::abort();
+    return std::move(*r);
+  }
   [[nodiscard]] constexpr bool IsOwned() const noexcept { return is_owned_; }
   [[nodiscard]] constexpr BytesView View() const noexcept { return BytesView{data_}; }
   [[nodiscard]] constexpr std::span<const std::uint8_t> Span() const noexcept { return data_; }
@@ -194,7 +208,7 @@ class Bytes {
 
   constexpr void Clear() noexcept {
     data_ = {};
-    owned_.clear();
+    owned_.Clear();
     is_owned_ = false;
   }
 
@@ -204,46 +218,48 @@ class Bytes {
     return Bytes(data_.subspan(offset, clamped));
   }
 
-  [[nodiscard]] constexpr Bytes Slice(std::size_t offset, std::size_t len) const {
+  [[nodiscard]] constexpr Result<Bytes> TrySlice(std::size_t offset, std::size_t len) const noexcept {
     if (offset >= data_.size()) return Bytes{};
-    const std::size_t clamped = std::min(len, data_.size() - offset);
-    const auto sub = data_.subspan(offset, clamped);
-    return is_owned_ ? CopyFromSlice(sub) : Bytes(sub);
+    auto view = data_.subspan(offset, std::min(len, data_.size() - offset));
+    if (is_owned_) return TryCopyFromSlice(view);
+    return Bytes(view);
   }
-
+  [[nodiscard]] constexpr Result<Bytes> TrySplitTo(std::size_t at) noexcept {
+    auto r = TrySlice(0, at);
+    if (r) Consume(at);
+    return r;
+  }
+  [[nodiscard]] constexpr Result<Bytes> TrySplitOff(std::size_t at) noexcept {
+    const auto split = std::min(at, data_.size());
+    auto r = TrySlice(split, data_.size() - split);
+    if (r) {
+      if (is_owned_) (void)owned_.TryResize(split);
+      data_ = data_.first(split);
+    }
+    return r;
+  }
+  [[nodiscard]] constexpr Bytes Slice(std::size_t offset, std::size_t len) const {
+    auto r = TrySlice(offset, len);
+    if (!r) std::abort();
+    return std::move(*r);
+  }
   [[nodiscard]] constexpr Bytes SplitTo(std::size_t at) {
-    const std::size_t split = std::min(at, data_.size());
-    if (!is_owned_) {
-      const Bytes prefix(data_.subspan(0, split));
-      data_ = data_.subspan(split);
-      return prefix;
-    }
-    Bytes prefix = CopyFromSlice(data_.subspan(0, split));
-    owned_.erase(owned_.begin(), owned_.begin() + static_cast<std::ptrdiff_t>(split));
-    data_ = std::span<const std::uint8_t>(owned_.data(), owned_.size());
-    return prefix;
+    auto r = TrySplitTo(at);
+    if (!r) std::abort();
+    return std::move(*r);
   }
-
   [[nodiscard]] constexpr Bytes SplitOff(std::size_t at) {
-    const std::size_t split = std::min(at, data_.size());
-    if (!is_owned_) {
-      const Bytes suffix(data_.subspan(split));
-      data_ = data_.subspan(0, split);
-      return suffix;
-    }
-    Bytes suffix = CopyFromSlice(data_.subspan(split));
-    owned_.resize(split);
-    data_ = std::span<const std::uint8_t>(owned_.data(), owned_.size());
-    return suffix;
+    auto r = TrySplitOff(at);
+    if (!r) std::abort();
+    return std::move(*r);
   }
-
   constexpr void Consume(std::size_t n) noexcept {
     const std::size_t step = std::min(n, data_.size());
     if (!is_owned_) {
       data_ = data_.subspan(step);
       return;
     }
-    owned_.erase(owned_.begin(), owned_.begin() + static_cast<std::ptrdiff_t>(step));
+    (void)owned_.TryAssign(data_.subspan(step));
     data_ = std::span<const std::uint8_t>(owned_.data(), owned_.size());
   }
 
@@ -297,7 +313,7 @@ class Bytes {
 
  private:
   std::span<const std::uint8_t> data_{};
-  std::vector<std::uint8_t> owned_{};
+  detail::FallibleBuffer<std::uint8_t> owned_{};
   bool is_owned_{false};
 };
 
@@ -455,7 +471,7 @@ class BytesMut {
 
 class ByteBuffer {
  public:
-  explicit ByteBuffer(std::size_t initial_capacity = 16384uz) : storage_(initial_capacity, 0), read_pos_(0), write_pos_(0) {}
+  explicit ByteBuffer(std::size_t initial_capacity = 16384uz) noexcept { (void)storage_.TryResize(initial_capacity); }
 
   [[nodiscard]] std::span<const std::uint8_t> ReadableSpan() const noexcept {
     return {storage_.data() + read_pos_, write_pos_ - read_pos_};
@@ -504,22 +520,23 @@ class ByteBuffer {
     write_pos_ = 0;
   }
 
-  [[nodiscard]] Result<void> Append(std::span<const std::uint8_t> src) {
+  [[nodiscard]] Result<void> Append(std::span<const std::uint8_t> src) noexcept {
     if (src.empty()) return {};
-    if (auto res = EnsureWritable(src.size()); !res.has_value()) return res;
-    std::memcpy(storage_.data() + write_pos_, src.data(), src.size());
+    if (src.size() > storage_.size() - write_pos_) {
+      // Growth or compaction can invalidate a view of our own readable bytes.
+      const auto less = std::less<const std::uint8_t*>{};
+      if (!Empty() && !less(src.data(), Data()) && less(src.data(), Data() + Size())) {
+        const auto offset = src.data() - Data();
+        if (auto r = EnsureWritable(src.size()); !r) return r;
+        src = ReadableSpan().subspan(static_cast<std::size_t>(offset), src.size());
+      } else if (auto r = EnsureWritable(src.size()); !r)
+        return r;
+    }
+    std::memmove(storage_.data() + write_pos_, src.data(), src.size());
     write_pos_ += src.size();
     return {};
   }
-
-  [[nodiscard]] Result<void> AppendString(std::string_view sv) {
-    if (sv.empty()) return {};
-    if (auto res = EnsureWritable(sv.size()); !res.has_value()) return res;
-    std::memcpy(storage_.data() + write_pos_, sv.data(), sv.size());
-    write_pos_ += sv.size();
-    return {};
-  }
-
+  [[nodiscard]] Result<void> AppendString(std::string_view sv) noexcept { return Append(Bytes::FromString(sv).Span()); }
   [[nodiscard]] Result<void> PutU8(std::uint8_t v) {
     const std::array<std::uint8_t, 1> buf{v};
     return Append(buf);
@@ -534,18 +551,22 @@ class ByteBuffer {
   [[nodiscard]] Result<void> PutU32Be(std::uint32_t v) { return Append(detail::EncodeU32Be(v)); }
   [[nodiscard]] Result<void> PutU64Be(std::uint64_t v) { return Append(detail::EncodeU64Be(v)); }
 
+  [[nodiscard]] Result<void> TryReserve(std::size_t n) noexcept { return Reserve(n); }
+  [[nodiscard]] Result<void> TryAppend(std::span<const std::uint8_t> src) noexcept { return Append(src); }
+  [[nodiscard]] Result<void> TryAppendString(std::string_view sv) noexcept { return AppendString(sv); }
+  [[nodiscard]] Result<Bytes> TrySplitTo(std::size_t n) noexcept {
+    const auto count = std::min(n, Size());
+    auto r = Bytes::TryCopyFromSlice(ReadableSpan().first(count));
+    if (r) Consume(count);
+    return r;
+  }
+  [[nodiscard]] Result<Bytes> TryFreeze() noexcept { return TrySplitTo(Size()); }
   [[nodiscard]] Bytes SplitTo(std::size_t n) {
-    const std::size_t count = std::min(n, Size());
-    Bytes out = Bytes::CopyFromSlice(ReadableSpan().subspan(0, count));
-    Consume(count);
-    return out;
+    auto r = TrySplitTo(n);
+    if (!r) std::abort();
+    return std::move(*r);
   }
-
-  [[nodiscard]] Bytes Freeze() {
-    Bytes out = Bytes::CopyFromSlice(ReadableSpan());
-    Clear();
-    return out;
-  }
+  [[nodiscard]] Bytes Freeze() { return SplitTo(Size()); }
 
  private:
   [[nodiscard]] Result<void> EnsureWritable(std::size_t needed) {
@@ -555,23 +576,21 @@ class ByteBuffer {
     }
     if (storage_.size() - write_pos_ >= needed) return {};
     const std::size_t readable = Size();
+    if (needed > storage_.size() - readable) {
+      const auto minimum = uarch::checked_add(readable, needed);
+      if (!minimum) return std::unexpected(Error::BufferOverflow());
+      const auto doubled = uarch::checked_mul(storage_.size(), 2uz);
+      if (auto r = storage_.TryResize(std::max(*minimum, doubled.value_or(0))); !r) return r;
+    }
     if (read_pos_ > 0) {
-      if (readable > 0) std::memmove(storage_.data(), storage_.data() + read_pos_, readable);
+      std::memmove(storage_.data(), Data(), readable);
       read_pos_ = 0;
       write_pos_ = readable;
-      if (storage_.size() - write_pos_ >= needed) return {};
     }
-    const auto min_cap = uarch::checked_add(write_pos_, needed);
-    if (!min_cap.has_value()) {
-      return std::unexpected(Error::FromProto(ProtoErrorCode::kBufferOverflow));
-    }
-    const auto doubled = uarch::checked_mul(storage_.size(), 2uz);
-    const std::size_t next_cap = doubled.has_value() ? std::max(*min_cap, *doubled) : *min_cap;
-    storage_.resize(next_cap, 0);
     return {};
   }
 
-  std::vector<std::uint8_t> storage_{};
+  detail::FallibleBuffer<std::uint8_t> storage_{};
   std::size_t read_pos_{0};
   std::size_t write_pos_{0};
 };

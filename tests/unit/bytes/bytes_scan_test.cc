@@ -231,6 +231,11 @@ void TestSimdAndSwarScanners() noexcept {
     const auto scalar_found = uarch::run<nexora::detail::FindByteKernel{}>(uarch::Scalar{}, std::span<const std::uint8_t>(hay),
                                                                            static_cast<std::uint8_t>(':'));
     Check(scalar_found == found);
+    auto selected = nexora::detail::ActiveScanTier().dispatch([&](auto token) noexcept {
+      return nexora::detail::RunScanKernelWithToken<nexora::detail::FindByteKernel>(token, std::span<const std::uint8_t>(hay),
+                                                                                    static_cast<std::uint8_t>(':'));
+    });
+    Check(selected == scalar_found);
   }
 
   // Verify IsValidHeaderValue & IsValidHeaderName with valid/invalid bytes at offsets 0..15 in a

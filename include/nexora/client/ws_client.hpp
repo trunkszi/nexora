@@ -3,6 +3,7 @@
 #include <openssl/evp.h>
 #include <openssl/rand.h>
 
+#include <algorithm>
 #include <array>
 #include <cstring>
 #include <memory>
@@ -21,6 +22,12 @@
 #include <string_view>
 
 namespace nexora {
+namespace detail {
+[[nodiscard]] constexpr std::uint32_t WebSocketConnectBudget(std::uint32_t remaining, std::size_t attempts) noexcept {
+  if (!remaining || !attempts) return 0;
+  return std::max<std::uint32_t>(1, static_cast<std::uint32_t>(remaining / attempts));
+}
+}  // namespace detail
 struct WebSocketClientConfig {
   std::uint32_t default_timeout_ms{2000};
   bool enable_tls{true};
@@ -79,7 +86,7 @@ class WebSocketClient {
     if (!encoded) return std::unexpected(encoded.error());
     auto appended = output_.Append(encoded->ReadableSpan());
     if (appended) {
-      handshake_headers_ = request->headers;
+      handshake_headers_ = std::move(request->headers);
       phase_ = Phase::kHandshake;
     }
     return appended;
@@ -94,7 +101,7 @@ class WebSocketClient {
     return pumped;
   }
   [[nodiscard]] Result<void> Pump() noexcept {
-    if (phase_ == Phase::kHandshake) {
+    while (phase_ == Phase::kHandshake) {
       auto response = http1_.DecodeResponse(input_.ReadableSpan(), Method::kGet);
       if (!response) return std::unexpected(response.error());
       if (!*response) {
@@ -102,6 +109,8 @@ class WebSocketClient {
         return {};
       }
       input_.Consume((**response).consumed);
+      const auto status = (**response).message.status;
+      if (status.IsInformational() && status.AsU16() != StatusCode::kSwitchingProtocols) continue;
       auto accepted = WebSocketHandshake::ValidateUpgradeResponse((**response).message, std::string_view(key_.data(), 24),
                                                                   &handshake_headers_);
       if (!accepted) return accepted;
@@ -211,6 +220,7 @@ class WebSocketClient {
       return std::unexpected(Error::FromRuntime(RuntimeErrorCode::kConnectionClosed));
     }
     auto fed = Feed(std::span(bytes).first(*read));
+    if (fed && phase_ == Phase::kClosed) return Flush(transport, detail::Remaining(deadline));
     if (!fed && !PendingOutput().empty()) {
       if (!Flush(transport, std::min<std::uint32_t>(200, detail::Remaining(deadline)))) phase_ = Phase::kFailed;
     }
@@ -230,7 +240,8 @@ class WebSocketClient {
       return std::unexpected(Error::InvalidArgument());
     const auto deadline = detail::After(timeout_ms);
     if (!proactor_) {
-      runtime_ = std::make_unique<detail::NativeRuntime>();
+      runtime_.reset(new (std::nothrow) detail::NativeRuntime{});
+      if (!runtime_) return std::unexpected(Error::FromErrno(ENOMEM));
       if (auto initialized = runtime_->Init(); !initialized) return initialized;
       proactor_ = &*runtime_->proactor;
       resolver_ = &*runtime_->resolver;
@@ -248,7 +259,9 @@ class WebSocketClient {
     for (std::size_t index = 0; index < endpoints->size(); ++index) {
       auto selected = failover.SelectNext(detail::SteadyNowNs());
       if (!selected) break;
-      auto connected = stream_->Connect((*endpoints)[*selected], detail::Remaining(deadline));
+      const auto budget = detail::WebSocketConnectBudget(detail::Remaining(deadline), endpoints->size() - index);
+      if (!budget) return std::unexpected(Error::Timeout());
+      auto connected = stream_->Connect((*endpoints)[*selected], budget);
       if (connected) {
         error.reset();
         break;
@@ -264,11 +277,10 @@ class WebSocketClient {
         auto created = TlsClientConfig::CreateDefault();
         if (!created) return std::unexpected(created.error());
         defaults.emplace(std::move(*created));
-        constexpr std::array protocols{AlpnProtocol::kHttp11};
-        if (auto set = defaults->SetAlpn(protocols); !set) return set;
       }
+      constexpr std::array protocols{AlpnProtocol::kHttp11};
       const auto& config = config_.tls_config ? *config_.tls_config : *defaults;
-      if (auto secured = stream_->StartClient(config, uri.Host(), detail::Remaining(deadline)); !secured) {
+      if (auto secured = stream_->StartClient(config, uri.Host(), detail::Remaining(deadline), protocols); !secured) {
         stream_->Close();
         return secured;
       }
@@ -291,7 +303,9 @@ class WebSocketClient {
     return {};
   }
   [[nodiscard]] Result<void> SendText(std::string_view text) noexcept {
-    auto queued = Send(WebSocketMessage{.kind = WebSocketMessageKind::kText, .payload = Bytes::CopyFromString(text)});
+    auto message = TryMakeWebSocketText(text);
+    if (!message) return std::unexpected(message.error());
+    auto queued = Send(*message);
     if (!queued || !stream_) return queued;
     return Flush(*stream_, config_.default_timeout_ms);
   }
@@ -322,6 +336,7 @@ class WebSocketClient {
       }
       if (*message) {
         if ((**message).kind == WebSocketMessageKind::kClose) {
+          if (auto flushed = Flush(*stream_, detail::Remaining(deadline)); !flushed) return std::unexpected(flushed.error());
           [[maybe_unused]] const auto notify = stream_->SendCloseNotify(detail::Remaining(deadline));
           stream_->Close();
         }

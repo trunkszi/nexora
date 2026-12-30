@@ -67,11 +67,22 @@ bool AddExt(X509* cert, int nid, const char* value) {
   return added == 1;
 }
 
-Identity Mint(const char* common_name, const char* san) {
+bool RestrictDns(X509* cert) {
+  // DER NameConstraints with one permitted DNS subtree.
+  constexpr char der[] = "\x30\x13\xa0\x11\x30\x0f\x82\x0d.allowed.test";
+  bssl::UniquePtr<ASN1_OCTET_STRING> value(ASN1_OCTET_STRING_new());
+  if (!value || !ASN1_STRING_set(value.get(), der, sizeof(der) - 1)) return false;
+  bssl::UniquePtr<X509_EXTENSION> ext(X509_EXTENSION_create_by_NID(nullptr, NID_name_constraints, 1, value.get()));
+  return ext && X509_add_ext(cert, ext.get(), -1) == 1;
+}
+
+Identity Mint(const char* common_name, const char* san, int bits = 0, const EVP_MD* digest = EVP_sha256(),
+              const Identity* issuer = nullptr, bool ca = false, bool pss = false, bool expired = false) {
   Identity out;
-  EVP_PKEY_CTX* params = EVP_PKEY_CTX_new_id(EVP_PKEY_EC, nullptr);
+  EVP_PKEY_CTX* params = EVP_PKEY_CTX_new_id(bits ? EVP_PKEY_RSA : EVP_PKEY_EC, nullptr);
   if (params == nullptr || EVP_PKEY_keygen_init(params) != 1 ||
-      EVP_PKEY_CTX_set_ec_paramgen_curve_nid(params, NID_X9_62_prime256v1) != 1) {
+      (bits ? EVP_PKEY_CTX_set_rsa_keygen_bits(params, bits)
+            : EVP_PKEY_CTX_set_ec_paramgen_curve_nid(params, NID_X9_62_prime256v1)) != 1) {
     EVP_PKEY_CTX_free(params);
     return out;
   }
@@ -87,17 +98,34 @@ Identity Mint(const char* common_name, const char* san) {
   X509* raw = cert.get();
   if (X509_set_version(raw, 2) != 1 || ASN1_INTEGER_set(X509_get_serialNumber(raw), 7) != 1 ||
       X509_gmtime_adj(X509_getm_notBefore(raw), -60) == nullptr ||
-      X509_gmtime_adj(X509_getm_notAfter(raw), 31536000L) == nullptr || X509_set_pubkey(raw, key.get()) != 1) {
+      X509_gmtime_adj(X509_getm_notAfter(raw), expired ? -30L : 31536000L) == nullptr || X509_set_pubkey(raw, key.get()) != 1) {
     return out;
   }
+  auto issuer_cert_bio = nexora::detail::MemBio(issuer ? std::string_view(issuer->cert_pem) : "");
+  auto issuer_key_bio = nexora::detail::MemBio(issuer ? std::string_view(issuer->key_pem) : "");
+  bssl::UniquePtr<X509> parent(issuer ? PEM_read_bio_X509(issuer_cert_bio.get(), nullptr, nullptr, nullptr) : nullptr);
+  bssl::UniquePtr<EVP_PKEY> signer(issuer ? PEM_read_bio_PrivateKey(issuer_key_bio.get(), nullptr, nullptr, nullptr) : nullptr);
+  if (issuer && (!parent || !signer)) return out;
   X509_NAME* name = X509_get_subject_name(raw);
   if (X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC, reinterpret_cast<const unsigned char*>(common_name), -1, -1, 0) !=
           1 ||
-      X509_set_issuer_name(raw, name) != 1 || !AddExt(raw, NID_subject_alt_name, san) ||
-      !AddExt(raw, NID_basic_constraints, "critical,CA:FALSE") || !AddExt(raw, NID_key_usage, "critical,digitalSignature") ||
-      !AddExt(raw, NID_ext_key_usage, "serverAuth,clientAuth") || X509_sign(raw, key.get(), EVP_sha256()) <= 0) {
+      X509_set_issuer_name(raw, parent ? X509_get_subject_name(parent.get()) : name) != 1 ||
+      (san && !AddExt(raw, NID_subject_alt_name, san)) ||
+      !AddExt(raw, NID_basic_constraints, ca ? "critical,CA:TRUE" : "critical,CA:FALSE") ||
+      !AddExt(raw, NID_key_usage, ca ? "critical,keyCertSign" : "critical,digitalSignature") ||
+      !(ca ? (!issuer || RestrictDns(raw)) : AddExt(raw, NID_ext_key_usage, "serverAuth,clientAuth"))) {
     return out;
   }
+  auto* signing_key = signer ? signer.get() : key.get();
+  if (pss) {
+    bssl::UniquePtr<EVP_MD_CTX> ctx(EVP_MD_CTX_new());
+    EVP_PKEY_CTX* pk = nullptr;
+    if (!ctx || !EVP_DigestSignInit(ctx.get(), &pk, digest, nullptr, signing_key) ||
+        EVP_PKEY_CTX_set_rsa_padding(pk, RSA_PKCS1_PSS_PADDING) != 1 || EVP_PKEY_CTX_set_rsa_pss_saltlen(pk, -1) != 1 ||
+        X509_sign_ctx(raw, ctx.get()) <= 0)
+      return out;
+  } else if (X509_sign(raw, signing_key, digest) <= 0)
+    return out;
   std::unique_ptr<BIO, BioDel> cert_bio(BIO_new(BIO_s_mem()));
   std::unique_ptr<BIO, BioDel> key_bio(BIO_new(BIO_s_mem()));
   if (!cert_bio || !key_bio || PEM_write_bio_X509(cert_bio.get(), raw) != 1 ||
@@ -207,6 +235,22 @@ void HandshakeCoalesced() {
   Exchange(*client, *server, payload, payload.size());
 }
 
+void AlertBeforeCertificate() {
+  for (bool verify : {true, false}) {
+    auto config = verify ? nexora::TlsClientConfig::CreateDefault() : nexora::TlsClientConfig::CreateInsecureForTest();
+    Check(config.has_value());
+    if (!config) return;
+    for (auto alert : std::array<std::uint8_t, 2>{40, 120}) {
+      auto session = Session::CreateClient(*config, "localhost");
+      Check(session.has_value());
+      if (!session) return;
+      const std::array<std::uint8_t, 7> record{21, 3, 3, 0, 2, 2, alert};
+      auto result = session->FeedCiphertext(record);
+      Check(!result && result.error() == nexora::Error::FromProto(nexora::ProtoErrorCode::kTlsHandshakeFailed));
+    }
+  }
+}
+
 void MutualAuth() {
   const Identity server_id = Mint("localhost", "DNS:localhost");
   const Identity client_id = Mint("client", "DNS:client.local");
@@ -233,6 +277,15 @@ void MutualAuth() {
   if (!rejected || !server2) return;
   auto pumped = Pump(*rejected, *server2, 128);
   Check(!pumped.has_value());
+  Check(!pumped && pumped.error() == nexora::Error::FromProto(nexora::ProtoErrorCode::kTlsHandshakeFailed));
+  const auto unknown = Mint("other", "DNS:unknown");
+  Check(bare->SetClientIdentityPem(unknown.cert_pem, unknown.key_pem).has_value());
+  auto wrong = Session::CreateClient(*bare, "localhost");
+  auto verifier = Session::CreateServer(*server_cfg);
+  Check(wrong && verifier);
+  if (!wrong || !verifier) return;
+  auto failed = Pump(*wrong, *verifier, 128);
+  Check(!failed && failed.error() == nexora::Error::FromProto(nexora::ProtoErrorCode::kTlsVerifyFailed));
 }
 
 void AlpnSelection() {
@@ -261,6 +314,19 @@ void AlpnSelection() {
   if (!server_cfg || !client_cfg) return;
   constexpr std::array<nexora::AlpnProtocol, 1> server_only{nexora::AlpnProtocol::kHttp11};
   constexpr std::array<nexora::AlpnProtocol, 1> client_only{nexora::AlpnProtocol::kHttp2};
+  using Protocol = nexora::AlpnProtocol;
+  constexpr std::array both{Protocol::kHttp2, Protocol::kHttp11};
+  Check(server_cfg->SetAlpn(both).has_value());
+  Check(client_cfg->SetAlpn(both).has_value());
+  auto invalid = Session::CreateClient(*client_cfg, "localhost", std::array{Protocol::kNone});
+  Check(!invalid && invalid.error() == nexora::Error::FromProto(nexora::ProtoErrorCode::kTlsConfigError));
+  for (bool override_only : {true, false}) {
+    auto c = override_only ? Session::CreateClient(*client_cfg, "localhost", server_only)
+                           : Session::CreateClient(*client_cfg, "localhost");
+    auto peer = Session::CreateServer(*server_cfg);
+    Check(c && peer && Pump(*c, *peer, 200));
+    Check(c && c->NegotiatedAlpn() == (override_only ? Protocol::kHttp11 : Protocol::kHttp2));
+  }
   Check(server_cfg->SetAlpn(server_only).has_value());
   Check(client_cfg->SetAlpn(client_only).has_value());
   auto client = Session::CreateClient(*client_cfg, "localhost");
@@ -290,6 +356,7 @@ void CloseNotifyDrains() {
   Check(!again && again.error() == nexora::Error::FromProto(nexora::ProtoErrorCode::kTlsClosed));
   Check(Pump(*client, *server, 5).has_value());
   std::array<std::uint8_t, 8> extra{};
+  Check(server->IsPeerClosed());
   auto drained = server->ReadPlaintext(extra);
   Check(drained && *drained == 0);
   Check(server->SendCloseNotify().has_value());
@@ -346,6 +413,158 @@ void RejectUntrustedAndName() {
   if (!bad_name) Check(bad_name.error() == nexora::Error::FromProto(nexora::ProtoErrorCode::kInvalidArgument));
   auto empty_pem = nexora::TlsServerConfig::FromPem("", "");
   Check(!empty_pem);
+}
+
+bool Trusted(const Identity& id, nexora::TlsClientConfig& cfg, std::string_view name) {
+  auto sc = nexora::TlsServerConfig::FromPem(id.cert_pem, id.key_pem);
+  Check(sc.has_value());
+  if (!sc) return false;
+  auto c = Session::CreateClient(cfg, name);
+  auto server = Session::CreateServer(*sc);
+  Check(c && server);
+  if (!c || !server) return false;
+  auto result = Pump(*c, *server, 31);
+  if (!result) Check(result.error() == nexora::Error::FromProto(nexora::ProtoErrorCode::kTlsVerifyFailed));
+  return result.has_value();
+}
+
+void TrustPolicy() {
+  auto cfg = nexora::TlsClientConfig::CreateDefault();
+  Check(cfg.has_value());
+  if (!cfg) return;
+  Check(cfg->SetAlpn({}).has_value());
+  const auto id = Mint("host", "DNS:host,IP:::1");
+  const auto other = Mint("other", "DNS:other");
+  Check(cfg->SetCaCertPem(id.cert_pem + id.cert_pem).has_value());
+  for (auto tail : {"garbage", "-----BEGIN CERTIFICATE-----\ninvalid\n"}) {
+    Check(!cfg->SetCaCertPem(other.cert_pem + tail));
+    Check(!nexora::TlsServerConfig::FromPem(id.cert_pem + tail, id.key_pem));
+    Check(!nexora::TlsServerConfig::FromPem(id.cert_pem, id.key_pem + tail));
+  }
+  Check(Trusted(id, *cfg, "host."));
+  Check(Trusted(id, *cfg, "[::1]"));
+  Check(!Trusted(other, *cfg, "other"));
+  Check(cfg->SetCaCertPem(other.cert_pem).has_value());
+  Check(!Trusted(id, *cfg, "host"));
+  for (auto name : {"x-.test", "127.0.0.1.", "[::1", "::1]", "[::1].", "[127.0.0.1]", "[host]", "::1.", "999.1.1.1"})
+    Check(!Session::CreateClient(*cfg, name));
+  for (const auto& bad : {Mint("host", "DNS:host", 1024), Mint("host", "DNS:host", 2048, EVP_sha1()),
+                          Mint("host", "DNS:host", 2048, EVP_sha1(), nullptr, false, true)}) {
+    Check(cfg->SetCaCertPem(bad.cert_pem).has_value());
+    Check(!Trusted(bad, *cfg, "host"));
+  }
+  const auto expired = Mint("host", "DNS:host", 0, EVP_sha256(), nullptr, false, false, true);
+  Check(cfg->SetCaCertPem(expired.cert_pem).has_value());
+  Check(!Trusted(expired, *cfg, "host"));
+  auto wildcard = Mint("host", "DNS:h*.test.org");
+  Check(cfg->SetCaCertPem(wildcard.cert_pem).has_value());
+  Check(!Trusted(wildcard, *cfg, "host.test.org"));
+}
+
+void AnchorPolicy() {
+  auto cfg = nexora::TlsClientConfig::CreateDefault();
+  Check(cfg.has_value());
+  if (!cfg) return;
+  Check(cfg->SetAlpn({}).has_value());
+  const auto verify = [&](const Identity& root, const EVP_MD* digest, bool expected) {
+    auto leaf = Mint("host", "DNS:host", 0, digest, &root);
+    Check(cfg->SetCaCertPem(root.cert_pem).has_value());
+    Check(Trusted(leaf, *cfg, "host") == expected);
+  };
+  verify(Mint("Legacy", nullptr, 2048, EVP_sha1(), nullptr, true), EVP_sha256(), true);
+  verify(Mint("Weak", nullptr, 1024, EVP_sha256(), nullptr, true), EVP_sha256(), false);
+  verify(Mint("Current", nullptr, 2048, EVP_sha256(), nullptr, true), EVP_sha1(), false);
+  auto leaf = Mint("host", "DNS:host", 2048, EVP_sha1());
+  Check(cfg->SetCaCertPem(leaf.cert_pem).has_value());
+  Check(!Trusted(leaf, *cfg, "host"));
+}
+
+void AnnotatedPem() {
+  const auto id = Mint("host", "DNS:host");
+  const auto other = Mint("other", "DNS:other");
+  auto cfg = nexora::TlsClientConfig::CreateDefault();
+  Check(cfg.has_value());
+  if (!cfg) return;
+  Check(cfg->SetAlpn({}).has_value());
+  const std::string cert = "subject=CN = host\nissuer=CN = host\n" + id.cert_pem;
+  const std::string params = "-----BEGIN EC PARAMETERS-----\nBggqhkjOPQMBBw==\n-----END EC PARAMETERS-----\n";
+  Check(cfg->SetCaCertPem("# CA bundle\nOther\n=====\n" + other.cert_pem + cert).has_value());
+  Check(Trusted(id, *cfg, "host"));
+  Check(Trusted(other, *cfg, "other"));
+  Check(nexora::TlsServerConfig::FromPem(cert, "Key attributes\n" + params + id.key_pem).has_value());
+  auto input = nexora::detail::MemBio(id.key_pem);
+  bssl::UniquePtr<EVP_PKEY> key(PEM_read_bio_PrivateKey(input.get(), nullptr, nullptr, nullptr));
+  bssl::UniquePtr<BIO> traditional(BIO_new(BIO_s_mem()));
+  Check(key && traditional &&
+        PEM_write_bio_PrivateKey_traditional(traditional.get(), key.get(), nullptr, nullptr, 0, nullptr, nullptr) == 1);
+  if (!key || !traditional) return;
+  Check(nexora::TlsServerConfig::FromPem(cert, params + BioText(traditional.get())).has_value());
+  const std::string other_curve = "-----BEGIN EC PARAMETERS-----\nBgUrgQQAIg==\n-----END EC PARAMETERS-----\n";
+  Check(!nexora::TlsServerConfig::FromPem(cert, other_curve + id.key_pem));
+  Check(!cfg->SetCaCertPem(cert.substr(0, cert.size() - 1) + '\0'));
+  for (const auto* broken : {"-----BEGIN CERTIFICATE-----\n", "-----END CERTIFICATE-----\n", "-----BEGIN CERTIFICATE----\n",
+                             "-----BEGIN CERTIFICATE-----\n!\n-----END CERTIFICATE-----\n"}) {
+    Check(!cfg->SetCaCertPem(other.cert_pem + broken + cert));
+  }
+  Check(!cfg->SetCaCertPem(cert + "# trailing text\n"));
+  Check(!nexora::TlsServerConfig::FromPem(cert, params + id.key_pem + "garbage"));
+  Check(!nexora::TlsServerConfig::FromPem(cert, "-----BEGIN EC PARAMETERS-----\n" + id.key_pem));
+  Check(
+      !nexora::TlsServerConfig::FromPem(cert, "-----BEGIN EC PARAMETERS-----\n!\n-----END EC PARAMETERS-----\n" + id.key_pem));
+  Check(!nexora::TlsServerConfig::FromPem(cert, params + params + id.key_pem));
+}
+
+void AlternateIssuer() {
+  const auto root = Mint("Root", nullptr, 0, EVP_sha256(), nullptr, true);
+  Check(!root.cert_pem.empty());
+  const auto wrong = Mint("Issuer", nullptr, 0, EVP_sha256(), &root, true);
+  const auto right = Mint("Issuer", nullptr, 0, EVP_sha256(), &root, true);
+  auto leaf = Mint("outside.test", "IP:127.0.0.1", 0, EVP_sha256(), &right);
+  auto cfg = nexora::TlsClientConfig::CreateDefault();
+  Check(cfg && !wrong.cert_pem.empty() && !right.cert_pem.empty());
+  if (!cfg) return;
+  Check(cfg->SetAlpn({}).has_value());
+  Check(cfg->SetCaCertPem(right.cert_pem).has_value());
+  Check(!Trusted(leaf, *cfg, "127.0.0.1"));
+  Check(cfg->SetCaCertPem(root.cert_pem).has_value());
+  leaf.cert_pem += wrong.cert_pem;
+  Check(!Trusted(leaf, *cfg, "127.0.0.1"));
+  leaf.cert_pem += right.cert_pem;
+  Check(Trusted(leaf, *cfg, "127.0.0.1"));
+  Check(!Trusted(leaf, *cfg, "127.0.0.2"));
+  auto denied = Mint("outside.test", "DNS:outside.test", 0, EVP_sha256(), &right);
+  denied.cert_pem += right.cert_pem;
+  Check(!Trusted(denied, *cfg, "outside.test"));
+}
+
+void RecordBounds() {
+  auto sc = nexora::TlsServerConfig::SelfSignedForLocalhost();
+  auto cc = nexora::TlsClientConfig::CreateInsecureForTest();
+  Check(sc && cc);
+  if (!sc || !cc) return;
+  for (bool established : {false, true}) {
+    auto server = Session::CreateServer(*sc);
+    auto client = Session::CreateClient(*cc, "localhost");
+    Check(server && client);
+    if (!server || !client) return;
+    if (established) {
+      Check(Pump(*client, *server, 100).has_value());
+      const std::array<std::uint8_t, 16384> maximum{};
+      Exchange(*client, *server, maximum, 512);
+    }
+    const unsigned limit = established ? 16401U : 16640U;
+    const std::array<std::uint8_t, 5> header{23, 3, 3, static_cast<std::uint8_t>((limit + 1U) >> 8),
+                                             static_cast<std::uint8_t>(limit + 1U)};
+    Check(!server->FeedCiphertext(header));
+    Check(server->HasPendingCiphertextOut());
+    if (established)
+      Check(!Transfer(*server, *client, 1));
+    else {
+      std::array<std::uint8_t, 7> bytes{};
+      Check(server->TakeCiphertext(bytes) == 7U);
+      Check(bytes[0] == 21 && bytes[5] == 2 && bytes[6] == 22);
+    }
+  }
 }
 
 struct PemScratch {
@@ -513,8 +732,14 @@ void RequiredAlpnMatchesAndClears() {
 }  // namespace
 
 int main() {
+  AnchorPolicy();
+  AnnotatedPem();
+  AlternateIssuer();
+  TrustPolicy();
+  RecordBounds();
   HandshakeFragmented();
   HandshakeCoalesced();
+  AlertBeforeCertificate();
   MutualAuth();
   AlpnSelection();
   CloseNotifyDrains();

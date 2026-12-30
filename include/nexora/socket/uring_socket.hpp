@@ -209,22 +209,24 @@ class IoUringSocket {
     if (word_.InFlight() > 0) {
       DrainInFlightOnProactor();
     }
+    // A submitted close owns the descriptor number.
     const bool close_submitted = (word_.Phase() == SocketPhase::kCloseSubmitted);
-    if (word_.InFlight() > 0) {
-      if (quarantine_ != nullptr && HasTrackedToken()) {
+    // A tracked token means the kernel still holds the buffers, whatever the operation count says.
+    if (word_.InFlight() > 0 || HasTrackedToken()) {
+      if (HasTrackedToken()) {
+        // Tokens are armed and dropped only while a quarantine is bound.
+        if (quarantine_ == nullptr) [[unlikely]]
+          std::abort();
         const std::uint64_t ring_inst = (proactor_ != nullptr) ? proactor_->Instance() : 0ULL;
         quarantine_->Park(ring_inst, std::exchange(fd_, -1), std::move(rx_buffer_), std::move(tx_buffer_),
                           std::exchange(rx_token_, std::nullopt), std::exchange(tx_token_, std::nullopt),
                           std::exchange(connect_token_, std::nullopt));
       } else {
-        if (!HasTrackedToken() && fd_ >= 0) static_cast<void>(::close(fd_));
+        if (!close_submitted && fd_ >= 0) static_cast<void>(::close(fd_));
         UnquarantinedBufferLeaks() += (rx_buffer_.capacity() != 0 ? 1U : 0U) + (tx_buffer_.capacity() != 0 ? 1U : 0U);
         detail::LeakDmaBuffer(std::move(rx_buffer_));
         detail::LeakDmaBuffer(std::move(tx_buffer_));
         fd_ = -1;
-        rx_token_.reset();
-        tx_token_.reset();
-        connect_token_.reset();
       }
       rx_buffer_.clear();
       tx_buffer_.clear();
@@ -253,7 +255,7 @@ class IoUringSocket {
 
   template <std::size_t MaxRoutes>
   [[nodiscard]] Result<void> BindProactor(uring::Proactor& proactor, CompletionRoutes<MaxRoutes>& shared_routes) noexcept {
-    if (word_.InFlight() > 0) return std::unexpected(Error::FromRuntime(RuntimeErrorCode::kInvalidState));
+    if (word_.InFlight() > 0 || HasTrackedToken()) return std::unexpected(Error::FromRuntime(RuntimeErrorCode::kInvalidState));
     proactor_ = &proactor;
     quarantine_ = &shared_routes.Quarantine();
     shared_routes_ctx_ = static_cast<void*>(&shared_routes);
@@ -269,10 +271,10 @@ class IoUringSocket {
   void UnbindProactor() noexcept {
     if (word_.InFlight() > 0) {
       DrainInFlightOnProactor();
-      if (word_.InFlight() > 0) {
-        Quiesce();
-        return;
-      }
+    }
+    if (word_.InFlight() > 0 || HasTrackedToken()) {
+      Quiesce();
+      return;
     }
     ClearProactorBinding();
   }

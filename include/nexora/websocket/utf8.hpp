@@ -78,10 +78,10 @@ struct Utf8AsciiKernel {
     } else {
       return Utf8Cut{false, false, i};
     }
-    if (i + width > data.size()) {
+    if (i + 1 == data.size()) {
       return Utf8Cut{false, true, i};
     }
-    for (std::size_t j = 1; j < width; ++j) {
+    for (std::size_t j = 1; j < width && j < data.size() - i; ++j) {
       if ((data[i + j] & 0xc0U) != 0x80U) {
         return Utf8Cut{false, false, i};
       }
@@ -92,6 +92,7 @@ struct Utf8AsciiKernel {
     if (!ranged) {
       return Utf8Cut{false, false, i};
     }
+    if (width > data.size() - i) return Utf8Cut{false, true, i};
     i += width;
   }
   return Utf8Cut{true, false, data.size()};

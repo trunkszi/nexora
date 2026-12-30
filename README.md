@@ -166,6 +166,13 @@ Routine CI runs core tests on `clang-glibc-debug` and compiles
 respective checks. The weekly run or a manual run with `full_suite` enabled
 runs the complete matrix and static analysis.
 
+### Qualification
+
+The [reproduction guide](qualification/README.md) covers six standalone suites
+and ten negative controls. See the [measured results](qualification/RESULTS.md)
+for the quick and full runs, including certificate divergences and the scope
+of the allocation and syscall counts.
+
 ## Configuration, Lifecycle & Protocol Contracts
 
 - **Single-thread ownership & detached callback publication**: All mutable
@@ -197,6 +204,16 @@ runs the complete matrix and static analysis.
   at transport EOF. Bounded wrappers admit at most 64 pending requests or
   messages, and HTTP/1.1 bodies default to a 16 KiB codec limit (lowerable via
   `ClientConfig` or `ServerConfig`).
+- The HTTP/1 encoder counts every header field it adds, including `Host` and
+  `Content-Length`, toward the 64-field limit. Exceeding the limit returns
+  `ProtoErrorCode::kHttp1MessageTooLarge`.
+- An HTTP/2 stream cannot depend on itself. Nexora rejects a self-dependency
+  in `HEADERS` or `PRIORITY` with `GOAWAY(PROTOCOL_ERROR)`.
+- For `wss://`, `WebSocketClient` offers only `http/1.1` for the session
+  without changing the shared TLS configuration.
+- `TlsClientConfig::SetCaCertPem` replaces the trust store on success. Pass
+  all desired CA certificates in one PEM bundle. Trailing non-whitespace
+  garbage invalidates the bundle and leaves the previous store intact.
 - **TLS verification & external TLS server drivers**: TLS verifies peer trust
   chains and DNS/IP identity by default (`CreateInsecureForTest()` is reserved
   strictly for self-contained tests/examples), and `Shutdown()` sends TLS

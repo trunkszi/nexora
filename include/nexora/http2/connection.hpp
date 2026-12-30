@@ -1,11 +1,12 @@
 /** @file @brief Sans-IO HTTP/2 connection: streamed data events and optional coalesced bodies. */
 #pragma once
-
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <nexora/bytes/bytes.hpp>
+#include <nexora/bytes/detail/fallible_storage.hpp>
 #include <nexora/http/message.hpp>
 #include <nexora/http2/frame.hpp>
 #include <nexora/http2/hpack.hpp>
@@ -81,18 +82,23 @@ class Http2Bytes {
     if (this != &other) {
       owned_ = std::move(other.owned_);
       view_ = owned_.empty() ? other.view_ : std::span<const std::uint8_t>{owned_};
-      other.owned_.clear();
+      other.owned_.Clear();
       other.view_ = {};
     }
     return *this;
   }
 
   void SetView(std::span<const std::uint8_t> view) noexcept {
-    owned_.clear();
+    owned_.Clear();
     view_ = view;
   }
 
-  void AssignOwned(std::vector<std::uint8_t>&& owned) noexcept {
+  // Compatibility copies cannot report exhaustion. Protocol paths use TryAssignCopy.
+  void AssignOwned(std::vector<std::uint8_t>&& bytes) noexcept { AssignCopy(bytes); }
+  void AssignCopy(std::span<const std::uint8_t> bytes) {
+    if (!TryAssignCopy(bytes)) std::abort();
+  }
+  void AssignOwned(detail::FallibleBuffer<std::uint8_t>&& owned) noexcept {
     if (owned.empty()) {
       Clear();
       return;
@@ -101,14 +107,11 @@ class Http2Bytes {
     view_ = owned_;
   }
 
-  void AssignCopy(std::span<const std::uint8_t> bytes) {
-    if (bytes.empty()) {
-      Clear();
-      return;
-    }
-    AssignOwned(std::vector<std::uint8_t>(bytes.begin(), bytes.end()));
+  [[nodiscard]] Result<void> TryAssignCopy(std::span<const std::uint8_t> bytes) noexcept {
+    if (auto r = owned_.TryAssign(bytes); !r) return r;
+    view_ = owned_;
+    return {};
   }
-
   [[nodiscard]] constexpr std::span<const std::uint8_t> Span() const noexcept { return view_; }
   [[nodiscard]] operator std::span<const std::uint8_t>() const noexcept { return view_; }
   [[nodiscard]] std::size_t size() const noexcept { return view_.size(); }
@@ -119,12 +122,12 @@ class Http2Bytes {
   // Pointer iterators would model a contiguous range. GCC then prefers
   // span's range constructor over operator span under -Wconversion.
   void Clear() noexcept {
-    owned_.clear();
+    owned_.Clear();
     view_ = {};
   }
 
  private:
-  std::vector<std::uint8_t> owned_{};
+  detail::FallibleBuffer<std::uint8_t> owned_{};
   std::span<const std::uint8_t> view_{};
 };
 
@@ -305,11 +308,11 @@ class Http2Connection {
   static constexpr std::size_t kFieldScratchCap = 80;
 
   struct PinnedBytes {
-    std::vector<std::uint8_t> storage{};
+    detail::FallibleBuffer<std::uint8_t> storage{};
 
     [[nodiscard]] static PinnedBytes Allocate(std::size_t bytes) noexcept {
       PinnedBytes pinned;
-      pinned.storage.resize(bytes);
+      (void)pinned.storage.TryResize(bytes);
       return pinned;
     }
 
@@ -317,8 +320,8 @@ class Http2Connection {
     [[nodiscard]] const std::uint8_t* data() const noexcept { return storage.data(); }
     [[nodiscard]] std::size_t size() const noexcept { return storage.size(); }
     [[nodiscard]] std::span<std::uint8_t> Span() noexcept { return {storage.data(), storage.size()}; }
-    [[nodiscard]] std::uint8_t& operator[](std::size_t index) noexcept { return storage[index]; }
-    [[nodiscard]] const std::uint8_t& operator[](std::size_t index) const noexcept { return storage[index]; }
+    [[nodiscard]] std::uint8_t& operator[](std::size_t index) noexcept { return storage.data()[index]; }
+    [[nodiscard]] const std::uint8_t& operator[](std::size_t index) const noexcept { return storage.data()[index]; }
   };
 
   template <typename T = void>
@@ -345,6 +348,10 @@ class Http2Connection {
   void LocalEnd(Stream& slot, bool end_stream) noexcept;
   static void RemoteEnd(Stream& slot) noexcept;
   void CreditReset() noexcept;
+  [[nodiscard]] Result<void> ChargeReset() noexcept {
+    if (++peer_rsts_ > kMaxRapidResetBurst) return PeerFailHttp2(Http2ErrorCode::kEnhanceYourCalm);
+    return {};
+  }
   [[nodiscard]] bool OmitsBody(const Stream& slot) const noexcept;
   [[nodiscard]] static bool ConnectionSpecific(std::string_view name, std::string_view value) noexcept;
   [[nodiscard]] static Result<std::size_t> PushField(std::span<HeaderField> fields, std::size_t count, std::string_view name,
@@ -366,17 +373,21 @@ class Http2Connection {
   void DropIn(std::size_t bytes) noexcept;
   [[nodiscard]] std::uint8_t SlotsFor(const Http2FrameHeader& header) const noexcept;
   [[nodiscard]] std::size_t FramesNeeded(const Http2FrameHeader& header, std::span<const std::uint8_t> payload) const noexcept;
-  [[nodiscard]] std::size_t ControlBytesNeeded(const Http2FrameHeader& header,
-                                               std::span<const std::uint8_t> payload) const noexcept;
+  [[nodiscard]] Result<std::size_t> ControlBytesNeeded(const Http2FrameHeader& header,
+                                                       std::span<const std::uint8_t> payload) const noexcept;
   [[nodiscard]] bool WouldOverflowWindow(std::int64_t delta) const noexcept;
   [[nodiscard]] bool PeerStream(std::uint32_t stream_id) const noexcept;
   [[nodiscard]] bool LocalStream(std::uint32_t stream_id) const noexcept;
-  [[nodiscard]] static bool SettingListed(std::span<const std::uint8_t> payload, Http2SettingId id) noexcept;
+  [[nodiscard]] static bool EnablesPush(std::span<const std::uint8_t> payload) noexcept;
   [[nodiscard]] Result<void> ApplyWindowDelta(std::int64_t delta) noexcept;
   [[nodiscard]] Result<void> OnSettings(std::span<const std::uint8_t> payload, bool ack) noexcept;
   [[nodiscard]] Result<void> OnWindow(std::uint32_t stream_id, std::span<const std::uint8_t> payload) noexcept;
   [[nodiscard]] Result<void> OnData(const Http2FrameHeader& header, std::span<const std::uint8_t> payload) noexcept;
-  [[nodiscard]] Result<StatusCode> ParseStatus(std::string_view text) noexcept;
+  [[nodiscard]] Result<bool> CanAdmitWithoutReset(const Http2FrameHeader& header,
+                                                  std::span<const std::uint8_t> payload) const noexcept;
+  [[nodiscard]] Result<Http2ErrorCode> ApplyHeaders(Stream& slot, Http2Event& event, std::span<const HeaderField> fields,
+                                                    bool end_stream) const noexcept;
+  [[nodiscard]] static Result<StatusCode> ParseStatus(std::string_view text) noexcept;
   [[nodiscard]] Result<void> OnHeaders(Stream& slot, std::span<const HeaderField> fields, bool end_stream) noexcept;
   [[nodiscard]] Result<void> FinishHeaders(std::uint32_t stream_id, bool end_stream) noexcept;
   [[nodiscard]] Result<void> BufferHeader(std::uint32_t stream_id, std::span<const std::uint8_t> fragment, bool first,
@@ -400,7 +411,22 @@ class Http2Connection {
   Http2Settings peer_{};
   std::uint32_t next_id_;
   std::uint32_t last_peer_{0};
-  std::uint32_t evicted_peer_{0};
+  // Only locally reset streams may still have in-flight frames after eviction.
+  std::array<std::uint32_t, kStreamCap> evicted_resets_{};
+  // Once an exact ID ages out, tolerate ambiguous older IDs of that parity only.
+  std::array<std::uint32_t, 2> reset_floor_{};
+  std::size_t reset_cursor_{};
+  void RememberReset(std::uint32_t id) noexcept {
+    const auto old = evicted_resets_[reset_cursor_];
+    auto& floor = reset_floor_[old & 1U];
+    floor = std::max(floor, old);
+    evicted_resets_[reset_cursor_] = id;
+    reset_cursor_ = (reset_cursor_ + 1) % kStreamCap;
+  }
+  [[nodiscard]] bool EvictedReset(std::uint32_t id) const noexcept {
+    return id <= reset_floor_[id & 1U] || std::ranges::find(evicted_resets_, id) != evicted_resets_.end();
+  }
+  [[nodiscard]] Result<void> StreamFail(Stream& slot, Http2ErrorCode code = Http2ErrorCode::kProtocolError) noexcept;
   std::uint32_t goaway_last_sent_{0};
   std::uint32_t peer_rsts_{0};
   bool preface_done_;
@@ -414,6 +440,7 @@ class Http2Connection {
   bool cont_end_{false};
   bool drop_after_decode_{false};
   bool refuse_rst_{false};
+  std::uint8_t continuations_{};
   std::uint8_t empty_cont_{0};
   Error broken_error_{};
   std::uint32_t cont_stream_{0};

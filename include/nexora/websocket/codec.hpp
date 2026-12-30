@@ -26,6 +26,11 @@ struct WebSocketCloseFrame {
   constexpr bool operator==(const WebSocketCloseFrame&) const noexcept = default;
 };
 
+[[nodiscard]] inline Result<WebSocketMessage> TryMakeWebSocketText(std::string_view text) noexcept {
+  auto copy = Bytes::TryCopyFromString(text);
+  if (!copy) return std::unexpected(copy.error());
+  return WebSocketMessage{WebSocketMessageKind::kText, std::move(*copy), std::nullopt};
+}
 [[nodiscard]] inline WebSocketMessage MakeWebSocketText(std::string_view text) noexcept {
   return WebSocketMessage{WebSocketMessageKind::kText, Bytes::CopyFromString(text), std::nullopt};
 }
@@ -52,19 +57,21 @@ class WebSocketCodec {
     frame.fin = true;
     if (message.kind == WebSocketMessageKind::kText) {
       frame.opcode = WebSocketOpcode::kText;
-      frame.payload = message.payload;
+      frame.payload = Bytes::FromSpan(message.payload.Span());
     } else if (message.kind == WebSocketMessageKind::kBinary) {
       frame.opcode = WebSocketOpcode::kBinary;
-      frame.payload = message.payload;
+      frame.payload = Bytes::FromSpan(message.payload.Span());
     } else if (message.kind == WebSocketMessageKind::kPing) {
       frame.opcode = WebSocketOpcode::kPing;
-      frame.payload = message.payload;
+      frame.payload = Bytes::FromSpan(message.payload.Span());
     } else if (message.kind == WebSocketMessageKind::kPong) {
       frame.opcode = WebSocketOpcode::kPong;
-      frame.payload = message.payload;
+      frame.payload = Bytes::FromSpan(message.payload.Span());
     } else {
       frame.opcode = WebSocketOpcode::kClose;
       std::array<std::uint8_t, 125> close_buf{};
+      if (!message.close_code && !message.payload.Empty())
+        return std::unexpected(Error::FromProto(ProtoErrorCode::kWebSocketProtocolError));
       if (message.close_code.has_value()) {
         auto code = ws_detail::ValidateCloseCode(*message.close_code);
         if (!code.has_value()) {
@@ -78,7 +85,9 @@ class WebSocketCodec {
         if (!message.payload.Empty()) {
           std::memcpy(close_buf.data() + 2, message.payload.Data(), message.payload.Size());
         }
-        frame.payload = Bytes::CopyFromSlice(std::span<const std::uint8_t>(close_buf.data(), 2 + message.payload.Size()));
+        auto copied = Bytes::TryCopyFromSlice(std::span<const std::uint8_t>(close_buf.data(), 2 + message.payload.Size()));
+        if (!copied) return std::unexpected(copied.error());
+        frame.payload = std::move(*copied);
       }
     }
     return EncodeFrame(frame);
@@ -103,12 +112,15 @@ class WebSocketCodec {
     }
     Frag next;
     if (!WebSocketIsControl(frame.opcode)) {
-      auto advanced =
-          AdvanceFragment(out_active_, out_opcode_, out_size_, out_utf8_, frame.fin, frame.opcode, frame.payload.Span());
+      auto advanced = AdvanceFragment(out_active_, out_opcode_, out_size_, frame.opcode, frame.payload.Size());
       if (!advanced.has_value()) {
         return std::unexpected(advanced.error());
       }
       next = *advanced;
+      if (next.opcode == WebSocketOpcode::kText) {
+        next.utf8 = ws_detail::FeedUtf8(out_utf8_, frame.payload.Span(), frame.fin);
+        if (!next.utf8.ok) return std::unexpected(Error::FromProto(ProtoErrorCode::kWebSocketInvalidUtf8));
+      }
     }
     const bool masked = role_ == WebSocketRole::kClient;
     std::array<std::uint8_t, 4> mask{};
@@ -280,8 +292,7 @@ class WebSocketCodec {
   }
 
   [[nodiscard]] Result<Frag> AdvanceFragment(bool active, WebSocketOpcode active_opcode, std::size_t active_size,
-                                             ws_detail::Utf8State utf8, bool fin, WebSocketOpcode opcode,
-                                             std::span<const std::uint8_t> payload) const noexcept {
+                                             WebSocketOpcode opcode, std::size_t size) const noexcept {
     Frag next;
     if (active && opcode == WebSocketOpcode::kContinuation) {
       next.opcode = active_opcode;
@@ -290,17 +301,10 @@ class WebSocketCodec {
     } else {
       return std::unexpected(Error::FromProto(ProtoErrorCode::kWebSocketProtocolError));
     }
-    if (active_size > MaxMessage || payload.size() > MaxMessage - active_size) {
+    if (active_size > MaxMessage || size > MaxMessage - active_size) {
       return std::unexpected(Error::FromProto(ProtoErrorCode::kWebSocketPayloadTooLarge));
     }
-    next.size = active_size + payload.size();
-    if (next.opcode == WebSocketOpcode::kText) {
-      const auto fed = ws_detail::FeedUtf8(active ? utf8 : ws_detail::Utf8State{}, payload, fin);
-      if (!fed.ok) {
-        return std::unexpected(Error::FromProto(ProtoErrorCode::kWebSocketInvalidUtf8));
-      }
-      next.utf8 = fed;
-    }
+    next.size = active_size + size;
     return next;
   }
 
@@ -469,6 +473,11 @@ class WebSocketCodec {
         };
         ApplyWebSocketMask(std::span<std::uint8_t>(dest, take), turned);
       }
+      if (opcode_ == WebSocketOpcode::kText ||
+          (opcode_ == WebSocketOpcode::kContinuation && in_opcode_ == WebSocketOpcode::kText)) {
+        in_utf8_ = ws_detail::FeedUtf8(in_utf8_, {dest, take}, false);
+        if (!in_utf8_.ok) return std::unexpected(Error::FromProto(ProtoErrorCode::kWebSocketInvalidUtf8));
+      }
       if (!control_) {
         incoming_len_ += take;
       }
@@ -491,7 +500,9 @@ class WebSocketCodec {
       }
       WebSocketMessage message;
       message.kind = opcode_ == WebSocketOpcode::kPing ? WebSocketMessageKind::kPing : WebSocketMessageKind::kPong;
-      message.payload = Bytes::CopyFromSlice(payload);
+      auto copied = Bytes::TryCopyFromSlice(payload);
+      if (!copied) return std::unexpected(copied.error());
+      message.payload = std::move(*copied);
       return std::optional<WebSocketMessage>(std::move(message));
     }
     if (opcode_ == WebSocketOpcode::kClose) {
@@ -503,7 +514,9 @@ class WebSocketCodec {
       closed.kind = WebSocketMessageKind::kClose;
       closed.close_code = *close;
       if (payload.size() > 2) {
-        closed.payload = Bytes::CopyFromSlice(payload.subspan(2));
+        auto copied = Bytes::TryCopyFromSlice(payload.subspan(2));
+        if (!copied) return std::unexpected(copied.error());
+        closed.payload = std::move(*copied);
       }
       close_received_ = true;
       in_active_ = false;
@@ -511,20 +524,22 @@ class WebSocketCodec {
       out_active_ = false;
       return std::optional<WebSocketMessage>(std::move(closed));
     }
-    auto advanced = AdvanceFragment(in_active_, in_opcode_, in_size_, in_utf8_, fin_, opcode_, payload);
+    auto advanced = AdvanceFragment(in_active_, in_opcode_, in_size_, opcode_, payload.size());
     if (!advanced.has_value()) {
       return std::unexpected(advanced.error());
     }
     in_active_ = true;
     in_opcode_ = advanced->opcode;
     in_size_ = advanced->size;
-    in_utf8_ = advanced->utf8;
+    if (fin_ && in_utf8_.len != 0) return std::unexpected(Error::FromProto(ProtoErrorCode::kWebSocketInvalidUtf8));
     if (!fin_) {
       return std::optional<WebSocketMessage>{};
     }
     WebSocketMessage done;
     done.kind = in_opcode_ == WebSocketOpcode::kText ? WebSocketMessageKind::kText : WebSocketMessageKind::kBinary;
-    done.payload = Bytes::CopyFromSlice(std::span<const std::uint8_t>(incoming_.data(), incoming_len_));
+    auto copied = Bytes::TryCopyFromSlice(std::span<const std::uint8_t>(incoming_.data(), incoming_len_));
+    if (!copied) return std::unexpected(copied.error());
+    done.payload = std::move(*copied);
     incoming_len_ = 0;
     in_active_ = false;
     in_size_ = 0;
@@ -541,15 +556,10 @@ class WebSocketCodec {
     if (masked && RAND_bytes(mask.data(), 4) != 1) {
       return std::unexpected(Error::FromProto(ProtoErrorCode::kWebSocketProtocolError));
     }
-    if (pending_len_ > pending_.size()) {
-      return std::unexpected(Error::FromProto(ProtoErrorCode::kWebSocketPayloadTooLarge));
-    }
-    auto wired = WriteFrame(std::span<std::uint8_t>(pending_.data() + pending_len_, pending_.size() - pending_len_), true,
-                            WebSocketOpcode::kPong, payload, masked, mask);
-    if (!wired.has_value()) {
-      return std::unexpected(wired.error());
-    }
-    pending_len_ += *wired;
+    // Only the latest unanswered Ping needs a Pong. A queued failure Close is terminal.
+    auto wired = WriteFrame(pending_, true, WebSocketOpcode::kPong, payload, masked, mask);
+    if (!wired) return std::unexpected(wired.error());
+    pending_len_ = *wired;
     return {};
   }
 

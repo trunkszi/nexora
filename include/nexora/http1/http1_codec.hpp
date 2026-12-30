@@ -67,8 +67,12 @@ class Http1ClientCodec {
     if (!fields.has_value()) {
       return std::unexpected(fields.error());
     }
-    if (!req.headers.Contains("host")) {
-      auto host_ok = http1_detail::ValidateAuthority(req.uri.Authority());
+    const auto authority = req.method == Method::kConnect ? target : req.uri.Authority();
+    const auto supplied_host = req.headers.Get("host");
+    if (req.method == Method::kConnect && supplied_host && !AsciiEqualsIgnoreCase(*supplied_host, authority))
+      return std::unexpected(Error::FromProto(ProtoErrorCode::kHttp1ParseError));
+    if (!supplied_host) {
+      auto host_ok = http1_detail::ValidateAuthority(authority);
       if (!host_ok.has_value()) {
         return std::unexpected(host_ok.error());
       }
@@ -76,7 +80,7 @@ class Http1ClientCodec {
       if (!host.has_value()) {
         return std::unexpected(host.error());
       }
-      auto auth = head.Add(req.uri.Authority());
+      auto auth = head.Add(authority);
       if (!auth.has_value()) {
         return std::unexpected(auth.error());
       }
@@ -89,9 +93,16 @@ class Http1ClientCodec {
     if (!framing.has_value()) {
       return std::unexpected(framing.error());
     }
-    auto upgrade = http1_detail::ValidateUpgradeFraming(req.headers, *framing, req.body.Size());
+    if (!req.trailers.Empty() && framing->kind != http1_detail::Framing::Kind::kChunked)
+      return std::unexpected(Error::FromProto(ProtoErrorCode::kHttp1ParseError));
+    auto upgrade = http1_detail::ValidateUpgradeFraming(req.method, req.version, req.headers, *framing, req.body.Size());
     if (!upgrade.has_value()) {
       return std::unexpected(upgrade.error());
+    }
+    const auto field_count =
+        req.headers.Size() + (!supplied_host ? 1uz : 0uz) + (framing->kind == http1_detail::Framing::Kind::kAbsent ? 1uz : 0uz);
+    if (field_count > Headers<>::Capacity()) {
+      return std::unexpected(Error::FromProto(ProtoErrorCode::kHttp1MessageTooLarge));
     }
     auto length = head.AddLength(*framing, req.body.Size());
     if (!length.has_value()) {
@@ -104,7 +115,8 @@ class Http1ClientCodec {
     if (head.Size() > MaxHeader) {
       return std::unexpected(Error::FromProto(ProtoErrorCode::kHttp1MessageTooLarge));
     }
-    auto framed = http1_detail::Assemble<MaxHeader + MaxBody + 64>(head.Bytes(), req.body.Span(), *framing);
+    auto framed =
+        http1_detail::Assemble<MaxHeader + MaxBody + 64, MaxHeader>(head.Bytes(), req.body.Span(), *framing, req.trailers);
     if (!framed.has_value()) {
       return framed;
     }
@@ -189,7 +201,7 @@ class Http1ClientCodec {
     pending_keep_ = Http1KeepAlive::kKeepAlive;
   }
 
-  [[nodiscard]] Result<void> OpenResponse(const http1_detail::Head& head, Method request_method) noexcept {
+  [[nodiscard]] Result<void> OpenResponse(http1_detail::Head& head, Method request_method) noexcept {
     const auto start = head.start;
     const auto sp1 = start.find(' ');
     const auto sp2 = (sp1 == std::string_view::npos) ? sp1 : start.find(' ', sp1 + 1);
@@ -234,11 +246,11 @@ class Http1ClientCodec {
     }
     pending_version_ = *version;
     pending_status_ = *status;
-    pending_headers_ = head.headers;
     pending_upgrade_ = upgrade;
     pending_keep_ = framing.kind == http1_detail::Framing::Kind::kUntilClose
                         ? Http1KeepAlive::kClose
                         : http1_detail::Persistence(*version, head.headers, upgrade);
+    pending_headers_ = std::move(head.headers);
     if (encode_closed_ && !status->IsInformational() && !upgrade) {
       pending_keep_ = Http1KeepAlive::kClose;
     }
@@ -386,8 +398,9 @@ class Http1ServerCodec {
     if (!status.has_value()) {
       return std::unexpected(status.error());
     }
+    const bool tunnel = request_method == Method::kConnect && status->IsSuccess();
     const bool status_bodyless =
-        status->IsInformational() || status->AsU16() == StatusCode::kNoContent || status->AsU16() == 304;
+        tunnel || status->IsInformational() || status->AsU16() == StatusCode::kNoContent || status->AsU16() == 304;
     if ((status_bodyless || status->AsU16() == 205) && !resp.body.Empty()) {
       return std::unexpected(Error::FromProto(ProtoErrorCode::kHttp1ParseError));
     }
@@ -430,11 +443,18 @@ class Http1ServerCodec {
     if (!framing.has_value()) {
       return std::unexpected(framing.error());
     }
+    if (tunnel && framing->kind != http1_detail::Framing::Kind::kAbsent)
+      return std::unexpected(Error::FromProto(ProtoErrorCode::kHttp1ParseError));
     auto status_ok = http1_detail::ValidateStatusFraming(*status, *framing);
     if (!status_ok.has_value()) {
       return std::unexpected(status_ok.error());
     }
-    if (!status_bodyless) {
+    if (!status_bodyless &&
+        !(request_method == Method::kHead && resp.body.Empty() && framing->kind == http1_detail::Framing::Kind::kLength)) {
+      const auto field_count = resp.headers.Size() + (framing->kind == http1_detail::Framing::Kind::kAbsent ? 1uz : 0uz);
+      if (field_count > Headers<>::Capacity()) {
+        return std::unexpected(Error::FromProto(ProtoErrorCode::kHttp1MessageTooLarge));
+      }
       auto length = head.AddLength(*framing, resp.body.Size());
       if (!length.has_value()) {
         return std::unexpected(length.error());
@@ -450,11 +470,11 @@ class Http1ServerCodec {
     const bool suppress = status_bodyless || request_method == Method::kHead;
     const http1_detail::Framing written = suppress ? http1_detail::Framing{} : *framing;
     const auto payload = suppress ? std::span<const std::uint8_t>{} : resp.body.Span();
-    auto framed = http1_detail::Assemble<MaxHeader + MaxBody + 64>(head.Bytes(), payload, written);
+    auto framed = http1_detail::Assemble<MaxHeader + MaxBody + 64, MaxHeader>(head.Bytes(), payload, written, resp.trailers);
     if (!framed.has_value()) {
       return framed;
     }
-    const bool upgrade = status->AsU16() == StatusCode::kSwitchingProtocols;
+    const bool upgrade = tunnel || status->AsU16() == StatusCode::kSwitchingProtocols;
     if (!status->IsInformational() || upgrade) {
       const auto keep = http1_detail::Persistence(resp.version, resp.headers, upgrade);
       // A request decoded later must not block a response that was already queued.
@@ -481,7 +501,7 @@ class Http1ServerCodec {
     pending_keep_ = Http1KeepAlive::kKeepAlive;
   }
 
-  [[nodiscard]] Result<void> OpenRequest(const http1_detail::Head& head, Scheme default_scheme) noexcept {
+  [[nodiscard]] Result<void> OpenRequest(http1_detail::Head& head, Scheme default_scheme) noexcept {
     const auto start = head.start;
     const auto sp1 = start.find(' ');
     const auto sp2 = (sp1 == std::string_view::npos) ? sp1 : start.find(' ', sp1 + 1);
@@ -514,16 +534,16 @@ class Http1ServerCodec {
     if (!framing.has_value()) {
       return std::unexpected(framing.error());
     }
-    auto upgrade_body = http1_detail::ValidateUpgradeFraming(head.headers, *framing, 0);
+    auto upgrade_body = http1_detail::ValidateUpgradeFraming(*method, *version, head.headers, *framing, 0);
     if (!upgrade_body.has_value()) {
       return std::unexpected(upgrade_body.error());
     }
-    const bool upgrade = http1_detail::HasToken(head.headers, "upgrade", "websocket");
+    const bool upgrade = *upgrade_body;
     pending_method_ = *method;
     pending_uri_ = std::move(*uri);
     pending_version_ = *version;
-    pending_headers_ = head.headers;
     pending_keep_ = http1_detail::Persistence(*version, head.headers, upgrade);
+    pending_headers_ = std::move(head.headers);
     if (upgrade) {
       phase_ = Phase::kHead;
       return {};

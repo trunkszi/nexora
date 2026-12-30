@@ -30,11 +30,17 @@ struct ForeignCounter {
     return {};
   }
 };
-int Serve(nexora::LoopbackListener& listener, int pong_ack_fd) noexcept {
+int Serve(nexora::LoopbackListener& listener, int pong_ack_fd, const nexora::TlsServerConfig* tls = nullptr,
+          bool required = false) noexcept {
   auto ring = uring::Proactor::Create();
   if (!ring) return 1;
-  nexora::detail::UringTransport stream(*ring);
+  nexora::SecureStream stream(*ring);
   if (!stream.Accept(listener.RawFd(), 2000)) return 2;
+  if (tls) {
+    auto started = stream.StartServer(*tls, 2000);
+    if (required) return 0;
+    if (!started || stream.Alpn() != nexora::AlpnProtocol::kHttp11) return 18;
+  }
   nexora::Http1ServerCodec<> codec;
   nexora::WebSocketServerSession websocket;
   nexora::BytesMut<16384> input;
@@ -54,6 +60,7 @@ int Serve(nexora::LoopbackListener& listener, int pong_ack_fd) noexcept {
     auto read = stream.ReadSome(bytes, 2000);
     if (!read || *read == 0 || !input.Append(std::span(bytes).first(*read))) return 5;
   }
+  if (tls) return stream.WriteAll(output.ReadableSpan(), 2000) ? 0 : 19;
   if (!websocket.Send(nexora::WebSocketMessage{.kind = nexora::WebSocketMessageKind::kText,
                                                .payload = nexora::Bytes::CopyFromString("welcome")}))
     return 6;
@@ -269,7 +276,31 @@ void RetainTextAcrossPongTimeout() noexcept {
   Check(::waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
 }  // namespace
+void CustomAlpn() {
+  using nexora::AlpnProtocol;
+  auto server = nexora::TlsServerConfig::SelfSignedForLocalhost();
+  auto config = nexora::TlsClientConfig::CreateInsecureForTest();
+  constexpr std::array protocols{AlpnProtocol::kHttp2, AlpnProtocol::kHttp11};
+  Check(server && config && server->SetAlpn(protocols) && config->SetAlpn(protocols));
+  for (bool required : {false, true}) {
+    if (required) Check(config->SetRequiredAlpn(AlpnProtocol::kHttp2).has_value());
+    auto listener = nexora::LoopbackListener::Bind();
+    Check(listener.has_value());
+    auto child = ::fork();
+    Check(child >= 0);
+    if (child == 0) std::_Exit(Serve(*listener, -1, &*server, required));
+    nexora::WebSocketClient client(nexora::WebSocketClientConfig{.tls_config = &*config});
+    auto uri = nexora::Uri::Parse("wss://localhost:" + std::to_string(listener->Port()) + "/echo");
+    Check(uri.has_value());
+    auto connected = client.Connect(*uri);
+    int status = 0;
+    Check(::waitpid(child, &status, 0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    Check(connected.has_value() != required);
+    if (required) Check(connected.error() == nexora::Error::FromProto(nexora::ProtoErrorCode::kTlsHandshakeFailed));
+  }
+}
 int main() {
+  CustomAlpn();
   auto listener = nexora::LoopbackListener::Bind();
   Check(listener.has_value());
   std::array<int, 2> pong_pipe{-1, -1};

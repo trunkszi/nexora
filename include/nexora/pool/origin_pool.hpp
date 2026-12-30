@@ -43,6 +43,8 @@ class OriginPool {
     std::array<std::uint32_t, 256> lease_epochs{};
     std::uint64_t created_at_ns{0};
     std::uint64_t last_used_at_ns{0};
+    // The connection that carries this slot's HTTP/2 streams: bound while the slot has none, cleared with the connection.
+    std::optional<std::uint64_t> connection_id{};
 
     [[nodiscard]] std::uint32_t AllocateLease() noexcept {
       for (std::uint32_t w = 0; w < active_leases.size(); ++w) {
@@ -88,6 +90,10 @@ class OriginPool {
   void* resolver_ctx_{nullptr};
   void (*cancel_query_fn_)(void* ctx, cares::QueryHandle handle) noexcept {nullptr};
 
+  [[nodiscard]] static constexpr OriginState ReadyState(Version version) noexcept {
+    return version == Version::kHttp2 ? OriginState::kReadyHttp2 : OriginState::kReadyHttp1;
+  }
+
   void CancelDnsHandles(std::span<const cares::QueryHandle> handles) noexcept {
     if (resolver_ctx_ != nullptr && cancel_query_fn_ != nullptr) {
       for (const auto& h : handles) cancel_query_fn_(resolver_ctx_, h);
@@ -116,13 +122,38 @@ class OriginPool {
       return &origins_[origin_count_++];
     }
     for (std::size_t i = 0; i < origin_count_; ++i) {
-      if (origins_[i].IsEvictable()) {
+      if (origins_[i].IsEvictable() && !HasSlot(origins_[i].origin)) {
         origins_[i] = OriginEntry{std::move(key)};
         TuneFailover(origins_[i]);
         return &origins_[i];
       }
     }
     return nullptr;
+  }
+
+  // Slots refer to their origin by key, so an origin with allocated slots keeps its entry.
+  [[nodiscard]] bool HasSlot(const OriginKey& key) const noexcept {
+    return std::ranges::any_of(slots_, [&key](const SlotEntry& s) noexcept { return s.allocated && s.key == key; });
+  }
+
+  [[nodiscard]] bool LifetimeOver(const SlotEntry& s, std::uint64_t now_ns) const noexcept {
+    return now_ns >= s.created_at_ns &&
+           now_ns - s.created_at_ns >= static_cast<std::uint64_t>(config_.EffectiveMaxLifetime().count());
+  }
+
+  [[nodiscard]] bool SlotExpired(const SlotEntry& s, std::uint64_t now_ns) const noexcept {
+    if (!s.allocated || s.busy || s.active_streams > 0) return false;
+    const auto idle_limit_ns = static_cast<std::uint64_t>(config_.EffectiveIdleTimeout().count());
+    return LifetimeOver(s, now_ns) || (now_ns >= s.last_used_at_ns && now_ns - s.last_used_at_ns >= idle_limit_ns);
+  }
+
+  static void RetireSlot(SlotEntry& s) noexcept {
+    if (s.generation >= SlotEntry::kMaxGeneration) {
+      s = SlotEntry{.retired = true, .generation = SlotEntry::kMaxGeneration};
+    } else {
+      const auto next_gen = static_cast<std::uint16_t>(s.generation + 1U);
+      s = SlotEntry{.generation = next_gen};
+    }
   }
 
   void TuneFailover(OriginEntry& entry) const noexcept {
@@ -132,27 +163,25 @@ class OriginPool {
     entry.failover.SetConfig(cfg);
   }
 
-  [[nodiscard]] std::uint32_t SlotMaxH2Streams(const OriginEntry& entry, std::size_t h2_ordinal) const noexcept {
-    const std::uint32_t max_h2 = std::min(config_.EffectiveMaxH2Streams(), kMaxSlotH2Leases);
-    std::size_t seen = 0;
-    for (const auto& c : entry.connections) {
-      if (c.version != Version::kHttp2) continue;
-      if (seen == h2_ordinal) return std::min(c.max_concurrent_streams, max_h2);
-      ++seen;
-    }
-    return max_h2;
+  [[nodiscard]] static PooledConnection* FindConnection(OriginEntry& entry, std::optional<std::uint64_t> id) noexcept {
+    if (!id) return nullptr;
+    const auto it = std::ranges::find(entry.connections, *id, &PooledConnection::connection_id);
+    return it == entry.connections.end() ? nullptr : &*it;
   }
 
-  void SyncH2StreamDelta(OriginEntry& entry, std::size_t h2_ordinal, bool inc) noexcept {
-    std::size_t seen = 0;
-    for (auto& c : entry.connections) {
-      if (c.version != Version::kHttp2) continue;
-      if (seen == h2_ordinal) {
-        c.active_streams = inc ? uarch::saturating_add(c.active_streams, 1U) : uarch::saturating_sub(c.active_streams, 1U);
-        return;
-      }
-      ++seen;
-    }
+  // The first HTTP/2 connection of the origin that no slot carries.
+  [[nodiscard]] PooledConnection* FreeH2Connection(OriginEntry& entry) noexcept {
+    const auto it = std::ranges::find_if(entry.connections, [&](const PooledConnection& c) noexcept {
+      return c.version == Version::kHttp2 && std::ranges::none_of(slots_, [&](const SlotEntry& s) noexcept {
+               return s.allocated && s.connection_id == c.connection_id && s.key == entry.origin;
+             });
+    });
+    return it == entry.connections.end() ? nullptr : &*it;
+  }
+
+  [[nodiscard]] std::uint32_t MaxH2Streams(const PooledConnection* connection) const noexcept {
+    const std::uint32_t max_h2 = std::min(config_.EffectiveMaxH2Streams(), kMaxSlotH2Leases);
+    return connection == nullptr ? max_h2 : std::min(connection->max_concurrent_streams, max_h2);
   }
 
  public:
@@ -173,26 +202,33 @@ class OriginPool {
 
   [[nodiscard]] Result<PoolSlotToken> Acquire(const OriginKey& key, Version version, std::uint64_t now_ns) noexcept {
     auto* entry = GetOrCreateOrigin(key);
+    // Expired slots of other origins may be all that pins the table.
+    if (entry == nullptr && EvictExpired(now_ns) != 0) entry = GetOrCreateOrigin(key);
     if (entry == nullptr) {
       return std::unexpected(Error::FromRuntime(RuntimeErrorCode::kPoolExhausted));
     }
     std::size_t per_origin_count = 0;
-    std::size_t h2_ordinal = 0;
     for (std::size_t i = 0; i < MaxSlots; ++i) {
       auto& s = slots_[i];
       if (!s.allocated || !(s.key == key)) continue;
+      if (SlotExpired(s, now_ns)) {
+        RetireSlot(s);
+        continue;
+      }
       ++per_origin_count;
       if (s.version != version) continue;
       if (version == Version::kHttp2) {
-        const std::size_t ord = h2_ordinal++;
-        const std::uint32_t cap = SlotMaxH2Streams(*entry, ord);
-        if (s.active_streams < cap) {
+        if (!s.connection_id && s.active_streams == 0) {
+          if (const auto* unused = FreeH2Connection(*entry)) s.connection_id = unused->connection_id;
+        }
+        auto* connection = FindConnection(*entry, s.connection_id);
+        if (s.active_streams < MaxH2Streams(connection) && !LifetimeOver(s, now_ns)) {
           const std::uint32_t lease = s.AllocateLease();
           if (lease == 0U) continue;
           s.active_streams = uarch::saturating_add(s.active_streams, 1U);
           s.busy = true;
           s.last_used_at_ns = now_ns;
-          SyncH2StreamDelta(*entry, ord, true);
+          if (connection != nullptr) connection->active_streams = uarch::saturating_add(connection->active_streams, 1U);
           return PoolSlotToken{static_cast<std::uint16_t>(i), s.generation, lease};
         }
         continue;
@@ -208,10 +244,12 @@ class OriginPool {
     if (per_origin_count >= config_.max_connections_per_origin) {
       return std::unexpected(Error::FromRuntime(RuntimeErrorCode::kPoolExhausted));
     }
-    if (version == Version::kHttp2 && SlotMaxH2Streams(*entry, h2_ordinal) == 0) {
+    auto* connection = version == Version::kHttp2 ? FreeH2Connection(*entry) : nullptr;
+    if (version == Version::kHttp2 && MaxH2Streams(connection) == 0) {
       return std::unexpected(Error::FromRuntime(RuntimeErrorCode::kPoolExhausted));
     }
     for (std::size_t i = 0; i < MaxSlots; ++i) {
+      if (SlotExpired(slots_[i], now_ns)) RetireSlot(slots_[i]);
       if (!slots_[i].allocated && !slots_[i].retired) {
         const std::uint16_t gen = (slots_[i].generation == 0) ? std::uint16_t{1} : slots_[i].generation;
         const auto prev_retired = slots_[i].retired_leases;
@@ -237,7 +275,10 @@ class OriginPool {
         }
         if (version == Version::kHttp2) {
           slots_[i].active_streams = 1U;
-          SyncH2StreamDelta(*entry, h2_ordinal, true);
+          if (connection != nullptr) {
+            slots_[i].connection_id = connection->connection_id;
+            connection->active_streams = uarch::saturating_add(connection->active_streams, 1U);
+          }
         }
         return PoolSlotToken{static_cast<std::uint16_t>(i), gen, lease};
       }
@@ -254,38 +295,28 @@ class OriginPool {
       --s.active_streams;
       s.busy = (s.active_streams > 0);
       if (auto* entry = FindOriginMut(s.key)) {
-        std::size_t ord = 0;
-        for (std::size_t i = 0; i < token.slot; ++i) {
-          if (slots_[i].allocated && slots_[i].key == s.key && slots_[i].version == Version::kHttp2) ++ord;
-        }
-        SyncH2StreamDelta(*entry, ord, false);
+        if (auto* connection = FindConnection(*entry, s.connection_id))
+          connection->active_streams = uarch::saturating_sub(connection->active_streams, 1U);
       }
     } else {
       if (!s.busy || !s.ReleaseLease(token.lease)) return false;
       s.busy = false;
     }
     s.last_used_at_ns = now_ns;
+    if (!s.busy) {
+      const auto idle = std::ranges::count_if(
+          slots_, [&s](const SlotEntry& other) noexcept { return other.allocated && !other.busy && other.key == s.key; });
+      if (static_cast<std::size_t>(idle) > config_.max_idle_per_origin) RetireSlot(s);
+    }
     return true;
   }
 
   std::size_t EvictExpired(std::uint64_t now_ns) noexcept {
     std::size_t evicted = 0;
-    const auto idle_limit_ns = static_cast<std::uint64_t>(config_.EffectiveIdleTimeout().count());
-    const auto life_limit_ns = static_cast<std::uint64_t>(config_.EffectiveMaxLifetime().count());
-    for (std::size_t i = 0; i < MaxSlots; ++i) {
-      auto& s = slots_[i];
-      if (!s.allocated || s.busy || s.active_streams > 0) continue;
-      const bool idle_exp = (now_ns >= s.last_used_at_ns) && ((now_ns - s.last_used_at_ns) >= idle_limit_ns);
-      const bool life_exp = (now_ns >= s.created_at_ns) && ((now_ns - s.created_at_ns) >= life_limit_ns);
-      if (idle_exp || life_exp) {
-        if (s.generation >= SlotEntry::kMaxGeneration) {
-          s = SlotEntry{.retired = true, .generation = SlotEntry::kMaxGeneration};
-        } else {
-          const auto next_gen = static_cast<std::uint16_t>(s.generation + 1U);
-          s = SlotEntry{.generation = next_gen};
-        }
-        ++evicted;
-      }
+    for (auto& s : slots_) {
+      if (!SlotExpired(s, now_ns)) continue;
+      RetireSlot(s);
+      ++evicted;
     }
     return evicted;
   }
@@ -364,7 +395,7 @@ class OriginPool {
   }
 
   [[nodiscard]] bool RegisterConnection(OriginKey origin, PooledConnection conn) noexcept {
-    const OriginState target = (conn.version == Version::kHttp2) ? OriginState::kReadyHttp2 : OriginState::kReadyHttp1;
+    const OriginState target = ReadyState(conn.version);
     auto* entry = GetOrCreateOrigin(std::move(origin));
     if (entry == nullptr || entry->connections.size() >= config_.max_connections_per_origin) return false;
     if (entry->state != target && !entry->CanTransitionTo(target)) return false;
@@ -450,15 +481,23 @@ class OriginPool {
                          [connection_id](const PooledConnection& c) noexcept { return c.connection_id == connection_id; }),
           entry.connections.end());
       if (entry.connections.size() == before) continue;
+      // The ID may be registered again; streams of the removed connection must not count against its successor.
+      for (auto& s : slots_) {
+        if (s.allocated && s.connection_id == connection_id && s.key == entry.origin) s.connection_id.reset();
+      }
       if (entry.connections.empty() && entry.waiters.empty() && !entry.active_connect.has_value()) {
         auto handles = std::exchange(entry.dns_handles, {});
         CancelDnsHandles(handles);
         static_cast<void>(entry.TransitionTo(OriginState::kIdle));
+      } else if (!entry.connections.empty() && entry.Superstate() == OriginSuperstate::kActive) {
+        // The state names a protocol that still has a connection; the newest one decides.
+        entry.state = ReadyState(entry.connections.back().version);
       }
       break;
     }
   }
 
+  // Connections to close: idle or lifetime limits reached, then the longest idle ones above max_idle_per_origin.
   [[nodiscard]] std::vector<std::uint64_t> Expired(std::chrono::steady_clock::time_point now) const noexcept {
     std::vector<std::uint64_t> expired_ids{};
     const auto idle_limit = config_.EffectiveIdleTimeout();
@@ -466,21 +505,34 @@ class OriginPool {
     for (std::size_t idx = 0; idx < origin_count_; ++idx) {
       const auto& entry = origins_[idx];
       const std::size_t total = entry.connections.size();
+      std::size_t idle = 0;
       for (std::size_t base = 0; base < total; base += 64) {
         const std::size_t end = std::min(base + 64, total);
         uarch::Bitmap64 expired_mask = uarch::Bitmap64::empty();
         for (std::size_t offset = 0; offset < (end - base); ++offset) {
           const auto& conn = entry.connections[base + offset];
-          const bool idle_expired = !conn.busy && conn.active_streams == 0 && (now - conn.last_used_at) >= idle_limit;
-          const bool lifetime_expired = !conn.busy && conn.active_streams == 0 && (now - conn.created_at) >= life_limit;
-          if (idle_expired || lifetime_expired) {
+          if (conn.busy || conn.active_streams != 0) continue;
+          if (now - conn.last_used_at >= idle_limit || now - conn.created_at >= life_limit) {
             expired_mask = expired_mask.set(static_cast<std::uint32_t>(offset));
+          } else {
+            ++idle;
           }
         }
         while (auto bit = expired_mask.pop_lowest_one()) {
           expired_ids.push_back(entry.connections[base + *bit].connection_id);
         }
       }
+      if (idle <= config_.max_idle_per_origin) continue;
+      std::vector<std::pair<std::chrono::steady_clock::time_point, std::uint64_t>> surplus{};
+      surplus.reserve(idle);
+      for (const auto& conn : entry.connections) {
+        if (conn.busy || conn.active_streams != 0) continue;
+        if (now - conn.last_used_at >= idle_limit || now - conn.created_at >= life_limit) continue;
+        surplus.emplace_back(conn.last_used_at, conn.connection_id);
+      }
+      std::ranges::sort(surplus);
+      surplus.resize(idle - config_.max_idle_per_origin);
+      for (const auto& [last_used, id] : surplus) expired_ids.push_back(id);
     }
     return expired_ids;
   }

@@ -3,11 +3,11 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <nexora/bytes/detail/fallible_storage.hpp>
 #include <nexora/error/runtime_error.hpp>
 #include <nexora/http/message.hpp>
 #include <nexora/http2/connection.hpp>
 #include <optional>
-#include <string>
 #include <string_view>
 
 namespace nexora::detail {
@@ -67,24 +67,33 @@ struct ServerDriveSpec {
   return chosen;
 }
 
-[[nodiscard]] inline std::optional<Request> BuildValidatedHttp2Request(Http2Event& event) noexcept {
+[[nodiscard]] inline Result<Request> BuildValidatedHttp2Request(Http2Event& event) noexcept {
+  const auto malformed = std::unexpected(Error::FromProto(ProtoErrorCode::kHttp2ProtocolError));
   if (event.scheme != "http" && event.scheme != "https" && event.scheme != "ws" && event.scheme != "wss") {
-    return std::nullopt;
+    return malformed;
   }
   const auto authority = ResolveHttp2Authority(event);
-  if (!authority.has_value()) return std::nullopt;
+  if (!authority.has_value()) return malformed;
   const bool asterisk = (event.method == Method::kOptions && event.path == "*");
-  if ((!asterisk && !event.path.starts_with('/')) || event.path.contains('#')) return std::nullopt;
+  if ((!asterisk && !event.path.starts_with('/')) || event.path.contains('#')) return malformed;
   for (const char ch : event.path) {
     const auto byte = static_cast<unsigned char>(ch);
-    if (byte <= 0x20 || byte >= 0x7f) return std::nullopt;
+    if (byte <= 0x20 || byte >= 0x7f) return malformed;
   }
   const std::string_view target = asterisk ? std::string_view{"/"} : std::string_view{event.path};
-  std::string url{};
-  url.reserve(event.scheme.size() + 3 + authority->size() + target.size());
-  url.append(event.scheme).append("://").append(*authority).append(target);
-  auto request = Request::Build(event.method, url);
-  if (!request) return std::nullopt;
+  FallibleBuffer<char> url;
+  const std::string_view scheme = event.scheme;
+  constexpr std::string_view separator = "://";
+  if (auto r = url.TryReserve(scheme.size() + separator.size() + authority->size() + target.size()); !r)
+    return std::unexpected(r.error());
+  for (auto part : {scheme, separator, *authority, target}) {
+    if (auto r = url.TryAppend(part); !r) return std::unexpected(r.error());
+  }
+  auto request = Request::Build(event.method, std::string_view(url.data(), url.size()));
+  if (!request) {
+    if (request.error().SysErrno() == ENOMEM) return std::unexpected(request.error());
+    return malformed;
+  }
   request->headers = std::move(event.headers);
   request->version = Version::kHttp2;
   return std::move(*request);

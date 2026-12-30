@@ -160,6 +160,12 @@ ctest --preset clang-glibc-asan-ubsan \
 仅改文档或 CLI 的拉取请求分别运行对应检查。每周定时任务或手动启用 `full_suite`
 时，执行完整矩阵和静态分析。
 
+### 专项验证
+
+[复现指南](qualification/README.md) 涵盖六组独立验证和十个负对照。
+[实测结果](qualification/RESULTS.md) 记录了快速与完整两轮运行的数据，
+并说明证书验证差异以及内存分配与系统调用的统计范围。
+
 ## 配置、生命周期与协议契约
 
 - **单线程所有权与脱离队列回调发布**：所有可变会话对象与绑定回调归属于单一
@@ -185,6 +191,15 @@ ctest --preset clang-glibc-asan-ubsan \
   处统一映射为 `RuntimeErrorCode::kConnectionClosed`。有界包装层最多容纳 64
   个待处理请求或消息，HTTP/1.1 正文默认上限为 16 KiB（可通过 `ClientConfig`
   或 `ServerConfig` 调低）。
+- HTTP/1 编码器会将自动添加的字段（包括 `Host` 和 `Content-Length`）计入
+  64 个字段的上限。超出上限时返回 `ProtoErrorCode::kHttp1MessageTooLarge`。
+- HTTP/2 流不能依赖自身。若 `HEADERS` 或 `PRIORITY` 指定自依赖，
+  Nexora 会发送 `GOAWAY(PROTOCOL_ERROR)`。
+- 对于 `wss://`，`WebSocketClient` 仅为当前会话提供 `http/1.1`，
+  不修改共享的 TLS 配置。
+- `TlsClientConfig::SetCaCertPem` 成功后会替换整个信任库。请将所有需要的 CA
+  证书放入同一个 PEM 证书包。若末尾含有非空白杂质，函数会拒绝该证书包，
+  原有信任库保持不变。
 - **TLS 校验与外部 TLS 服务端驱动**：TLS 默认校验对端证书信任链与 DNS/IP
   身份（`CreateInsecureForTest()` 仅限自包含测试与示例显式调用），
   `Shutdown()` 在关闭连接前发送 TLS `close_notify`。

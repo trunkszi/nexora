@@ -27,8 +27,10 @@ class TlsSession {
   TlsSession& operator=(TlsSession&& other) noexcept;
   ~TlsSession();
 
+  /// A nonempty ALPN override replaces only this session's offer.
   /// ClientHello is queued before this returns. `server_name` is SNI and the SAN/IP check.
-  [[nodiscard]] static Result<TlsSession> CreateClient(const TlsClientConfig& cfg, std::string_view server_name) noexcept;
+  [[nodiscard]] static Result<TlsSession> CreateClient(const TlsClientConfig& cfg, std::string_view server_name,
+                                                       std::span<const AlpnProtocol> alpn_override = {}) noexcept;
   [[nodiscard]] static Result<TlsSession> CreateServer(const TlsServerConfig& cfg) noexcept;
 
   /// Runs the handshake, then flushes queued plaintext and a deferred close_notify.
@@ -62,7 +64,7 @@ class TlsSession {
   [[nodiscard]] Result<void> FlushClose() noexcept;
   [[nodiscard]] Result<void> Adopt(SSL_CTX* ctx, bool client) noexcept;
 
-  static constexpr std::size_t kRecordBodyMax = 18432;
+  static constexpr std::size_t kRecordBodyMax = 16640;
   static constexpr std::size_t kQueueLimit = 65536;
 
   SSL* ssl_{nullptr};
@@ -151,10 +153,16 @@ inline bool TlsSession::WouldBlock(int rc) const noexcept {
 }
 
 inline Error TlsSession::Classify(int rc) const noexcept {
-  if (SSL_get_verify_mode(ssl_) != SSL_VERIFY_NONE && SSL_get_verify_result(ssl_) != X509_V_OK) {
+  const int status = SSL_get_error(ssl_, rc);
+  const auto error = ERR_peek_error();
+  const auto verify_result = SSL_get_verify_result(ssl_);
+  // AWS-LC reports INVALID_CALL until it has a peer certificate to verify.
+  const bool failed_verification =
+      SSL_get_verify_mode(ssl_) != SSL_VERIFY_NONE && verify_result != X509_V_OK && verify_result != X509_V_ERR_INVALID_CALL;
+  if (failed_verification || (status == SSL_ERROR_SSL && ERR_GET_LIB(error) == ERR_LIB_SSL &&
+                              ERR_GET_REASON(error) == SSL_R_CERTIFICATE_VERIFY_FAILED)) {
     return Error::FromProto(ProtoErrorCode::kTlsVerifyFailed);
   }
-  const int status = SSL_get_error(ssl_, rc);
   if (status == SSL_ERROR_ZERO_RETURN) return Error::FromProto(ProtoErrorCode::kTlsClosed);
   if (status == SSL_ERROR_SYSCALL) return Error::FromProto(ProtoErrorCode::kTlsIoError);
   return Error::FromProto(ProtoErrorCode::kTlsHandshakeFailed);
@@ -263,7 +271,14 @@ inline Result<std::size_t> TlsSession::FeedCiphertext(std::span<const std::uint8
       if (inbound_len_ < 5) break;
     }
     const auto body = static_cast<std::size_t>(inbound_[3]) << 8 | inbound_[4];
-    if (uarch::unlikely(body > kRecordBodyMax)) return Fail<std::size_t>(Error::FromProto(ProtoErrorCode::kTlsIoError));
+    // TLS 1.3 adds an inner content type and a 16-byte AEAD tag.
+    const auto limit = inbound_[0] != SSL3_RT_APPLICATION_DATA
+                           ? 16384U
+                           : (IsHandshakeComplete() || SSL_get_pending_cipher(ssl_) ? 16401U : kRecordBodyMax);
+    if (uarch::unlikely(body > limit)) {
+      static_cast<void>(SSL_send_fatal_alert(ssl_, SSL_AD_RECORD_OVERFLOW));
+      return Fail<std::size_t>(Error::FromProto(ProtoErrorCode::kTlsIoError));
+    }
     const std::size_t total = 5 + body;
     if (inbound_len_ < total) {
       const std::size_t take = std::min(total - inbound_len_, data.size() - consumed);
@@ -277,6 +292,17 @@ inline Result<std::size_t> TlsSession::FeedCiphertext(std::span<const std::uint8
     inbound_len_ = 0;
     if (wrote != static_cast<int>(total)) return Fail<std::size_t>(Error::FromProto(ProtoErrorCode::kTlsIoError));
     if (auto drove = DriveHandshake(); !drove) return std::unexpected(drove.error());
+    // Process alerts promptly without consuming application data ahead of the reader.
+    if (IsHandshakeComplete() && SSL_pending(ssl_) == 0) {
+      std::uint8_t byte{};
+      ERR_clear_error();
+      const int rc = SSL_peek(ssl_, &byte, 1);
+      if (rc <= 0 && !WouldBlock(rc)) {
+        if (SSL_get_error(ssl_, rc) != SSL_ERROR_ZERO_RETURN) return Fail<std::size_t>(Classify(rc));
+        peer_closed_ = true;
+        return data.size();
+      }
+    }
   }
   if (consumed == 0) {
     if (auto drove = DriveHandshake(); !drove) return std::unexpected(drove.error());
@@ -364,9 +390,10 @@ struct ServerName {
   if (dns.empty() || dns.size() > 253) return false;
   std::size_t label = 0;
   bool at_start = true;
+  bool hyphen = false;
   for (const char ch : dns) {
     if (ch == '.') {
-      if (label == 0 || label > 63) return false;
+      if (label == 0 || hyphen || label > 63) return false;
       label = 0;
       at_start = true;
       continue;
@@ -375,6 +402,7 @@ struct ServerName {
     if (!alpha && ch != '-') return false;
     if (at_start && ch == '-') return false;
     ++label;
+    hyphen = ch == '-';
     at_start = false;
     if (label > 63) return false;
   }
@@ -385,45 +413,47 @@ struct ServerName {
   if (name.size() >= ServerName::kCap || name.find('\0') != std::string_view::npos) {
     return std::unexpected(Error::FromProto(ProtoErrorCode::kInvalidArgument));
   }
+  const auto invalid = std::unexpected(Error::FromProto(ProtoErrorCode::kInvalidArgument));
+  const bool bracketed = name.starts_with('[') && name.ends_with(']');
+  if (bracketed) name = name.substr(1, name.size() - 2);
+  const bool dotted = name.ends_with('.');
+  if (dotted) name.remove_suffix(1);
+  if (name.empty()) return invalid;
   ServerName out;
   std::memcpy(out.text.data(), name.data(), name.size());
   out.len = name.size();
-  if (out.len > 0 && out.text[out.len - 1] == '.') {
-    --out.len;
-    out.text[out.len] = '\0';
-  } else {
-    out.text[out.len] = '\0';
-  }
+  out.text[out.len] = '\0';
   std::array<unsigned char, 16> address{};
-  if (inet_pton(AF_INET, out.text.data(), address.data()) == 1 || inet_pton(AF_INET6, out.text.data(), address.data()) == 1) {
-    out.ip = true;
-    return out;
-  }
-  if (!DnsOk(std::string_view(out.text.data(), out.len))) {
-    return std::unexpected(Error::FromProto(ProtoErrorCode::kInvalidArgument));
-  }
+  const bool v6 = inet_pton(AF_INET6, out.text.data(), address.data()) == 1;
+  if (bracketed && !v6) return invalid;
+  out.ip = v6 || inet_pton(AF_INET, out.text.data(), address.data()) == 1;
+  if (out.ip && dotted) return invalid;
+  if (!out.ip && (!DnsOk(name) || name.find_first_not_of("0123456789.") == name.npos)) return invalid;
   return out;
 }
 
 }  // namespace tls_detail
 
-inline Result<TlsSession> TlsSession::CreateClient(const TlsClientConfig& cfg, std::string_view server_name) noexcept {
+inline Result<TlsSession> TlsSession::CreateClient(const TlsClientConfig& cfg, std::string_view server_name,
+                                                   std::span<const AlpnProtocol> alpn_override) noexcept {
   if (cfg.Raw() == nullptr) return std::unexpected(Error::FromRuntime(RuntimeErrorCode::kInvalidState));
   auto prepared = tls_detail::PrepareName(server_name);
   if (!prepared) return std::unexpected(prepared.error());
   TlsSession session(nullptr);
   if (auto adopted = session.Adopt(cfg.Raw(), true); !adopted) return std::unexpected(adopted.error());
   session.required_alpn_ = cfg.required_alpn_;
-  const detail::AlpnWire* wire = detail::AlpnOf(cfg.Raw());
+  auto encoded = detail::EncodeAlpn(alpn_override);
+  if (!encoded) return std::unexpected(detail::ConfigError());
+  const detail::AlpnWire* wire = alpn_override.empty() ? detail::AlpnOf(cfg.Raw()) : &*encoded;
   if (wire != nullptr && wire->len > 0 && SSL_set_alpn_protos(session.ssl_, wire->bytes.data(), wire->len) != 0) {
     return std::unexpected(detail::ConfigError());
   }
   X509_VERIFY_PARAM* params = SSL_get0_param(session.ssl_);
   if (params == nullptr) return std::unexpected(detail::ConfigError());
+  X509_VERIFY_PARAM_set_hostflags(params, X509_CHECK_FLAG_NEVER_CHECK_SUBJECT | X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
   if (prepared->ip) {
     if (X509_VERIFY_PARAM_set1_ip_asc(params, prepared->text.data()) != 1) return std::unexpected(detail::ConfigError());
   } else {
-    X509_VERIFY_PARAM_set_hostflags(params, X509_CHECK_FLAG_NEVER_CHECK_SUBJECT);
     if (SSL_set_tlsext_host_name(session.ssl_, prepared->text.data()) != 1 ||
         X509_VERIFY_PARAM_set1_host(params, prepared->text.data(), prepared->len) != 1) {
       return std::unexpected(detail::ConfigError());

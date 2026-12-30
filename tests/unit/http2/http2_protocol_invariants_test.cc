@@ -19,23 +19,30 @@
 std::atomic<std::size_t> g_allocs{0};
 std::atomic<bool> g_arm{false};
 
-void* operator new(std::size_t sz) {
+// Pair the allocation counter's free-based deletes with both allocation families.
+void* operator new(std::size_t sz, const std::nothrow_t&) noexcept {
   if (g_arm.load(std::memory_order_relaxed)) g_allocs.fetch_add(1, std::memory_order_relaxed);
-  if (sz == 0) sz = 1;
-  if (void* memory = std::malloc(sz)) return memory;
-  std::abort();
+  return std::malloc(sz == 0 ? 1 : sz);
 }
-
-void* operator new(std::size_t sz, std::align_val_t al) {
+void* operator new(std::size_t sz, std::align_val_t al, const std::nothrow_t&) noexcept {
   if (g_arm.load(std::memory_order_relaxed)) g_allocs.fetch_add(1, std::memory_order_relaxed);
-  if (sz == 0) sz = 1;
   auto align = static_cast<std::size_t>(al);
   if (align < sizeof(void*)) align = sizeof(void*);
   void* memory = nullptr;
-  if (posix_memalign(&memory, align, sz) != 0) std::abort();
-  return memory;
+  return posix_memalign(&memory, align, sz == 0 ? 1 : sz) == 0 ? memory : nullptr;
 }
-
+void* operator new[](std::size_t sz, const std::nothrow_t& tag) noexcept { return ::operator new(sz, tag); }
+void* operator new[](std::size_t sz, std::align_val_t al, const std::nothrow_t& tag) noexcept {
+  return ::operator new(sz, al, tag);
+}
+void* operator new(std::size_t sz) {
+  if (void* memory = ::operator new(sz, std::nothrow)) return memory;
+  std::abort();
+}
+void* operator new(std::size_t sz, std::align_val_t al) {
+  if (void* memory = ::operator new(sz, al, std::nothrow)) return memory;
+  std::abort();
+}
 void* operator new[](std::size_t sz) { return ::operator new(sz); }
 void* operator new[](std::size_t sz, std::align_val_t al) { return ::operator new(sz, al); }
 void operator delete(void* p) noexcept { std::free(p); }
@@ -389,7 +396,7 @@ int Whitespace() {
     return Frame(nexora::Http2FrameType::kHeaders, flags, id, std::span<const std::uint8_t>(block.data(), *size));
   };
   auto bad_fed = link.server.FeedBytes(encoded_for(*stream, " a"));
-  if (!Proto(bad_fed, nexora::ProtoErrorCode::kHttp2ProtocolError)) return Fail(__LINE__);
+  if (!bad_fed || nexora::test::PayloadCode(link.server, nexora::Http2FrameType::kRstStream) != 1) return Fail(__LINE__);
   nexora::test::Link good;
   if (good.Handshake()) return Fail(__LINE__);
   auto other = good.client.OpenStream();
@@ -580,9 +587,62 @@ int SkipClosedWindow() {
   return 0;
 }
 
+int InvalidHeaders() {
+  using T = nexora::Http2FrameType;
+  using K = nexora::Http2Event::Kind;
+  for (const auto name : {":path", ":scheme", ":authority", "host", ":unknown"}) {
+    for (const auto bad :
+         {std::string_view("a\rb"), std::string_view("a\nb"), std::string_view("a\0b", 3), std::string_view(" a")}) {
+      nexora::test::Link link;
+      if (link.Handshake()) return Fail(__LINE__);
+      std::array<nexora::HeaderField, 5> fields{};
+      std::size_t count = 0;
+      auto add = [&](std::string_view key, std::string_view value) {
+        auto& f = fields[count++];
+        return f.name.TryAssign(key) && f.value.TryAssign(key == name ? bad : value);
+      };
+      if (!add(":method", "GET") || !add(":scheme", "https") || !add(":authority", "a") || !add(":path", "/"))
+        return Fail(__LINE__);
+      if ((std::string_view(name) == "host" || std::string_view(name) == ":unknown") && !add(name, bad)) return Fail(__LINE__);
+      nexora::HpackEncoder enc;
+      std::array<std::uint8_t, 128> block{};
+      auto n = enc.Encode(std::span(fields).first(count), block);
+      if (!n || !link.server.FeedBytes(Frame(T::kHeaders, 5, 1, std::span(block).first(*n))) ||
+          nexora::test::PayloadCode(link.server, T::kRstStream) != 1)
+        return Fail(__LINE__);
+      auto ev = link.server.PollEvent();
+      if (!ev || ev->kind != K::kStreamReset || ev->stream_id != 1 || link.server.PollEvent()) return Fail(__LINE__);
+      if (!link.server.FeedBytes(Frame(T::kHeaders, 5, 3, std::array<std::uint8_t, 3>{0x82, 0x87, 0x84})))
+        return Fail(__LINE__);
+      auto sibling = link.server.PollEvent();
+      if (!sibling || sibling->stream_id != 3 || sibling->kind != K::kHeaders) return Fail(__LINE__);
+    }
+  }
+  for (auto count : {65uz, 81uz}) {
+    nexora::test::Link link;
+    if (link.Handshake()) return Fail(__LINE__);
+    std::vector<std::uint8_t> block{0x82, 0x87, 0x84};
+    block.insert(block.end(), count, 0x90);
+    block.insert(block.end(), {0x40, 1, 'x', 1, 'y'});
+    if (!link.server.FeedBytes(Frame(T::kHeaders, 5, 1, block)) || nexora::test::PayloadCode(link.server, T::kRstStream) != 11)
+      return Fail(__LINE__);
+    Drain(link.server);
+    if (!link.server.FeedBytes(Frame(T::kHeaders, 5, 3, std::array<std::uint8_t, 4>{0x82, 0x87, 0x84, 0xbe})))
+      return Fail(__LINE__);
+    auto ev = link.server.PollEvent();
+    if (!ev || ev->headers.Get("x") != "y") return Fail(__LINE__);
+  }
+  nexora::test::Link link;
+  if (link.Handshake()) return Fail(__LINE__);
+  constexpr std::array<std::uint8_t, 9> mismatch{0x82, 0x87, 0x84, 0x41, 1, 'a', 0x66, 1, 'b'};
+  if (!link.server.FeedBytes(Frame(T::kHeaders, 5, 1, mismatch)) || nexora::test::PayloadCode(link.server, T::kRstStream) != 1)
+    return Fail(__LINE__);
+  return 0;
+}
 }  // namespace
 
 int main() {
+  if (int line = InvalidHeaders()) return line;
   for (int (*fn)() : {ZeroAllocWholeRpc, BoundaryPing, FragmentedPreface, Whitespace, BackpressureAndSlabBatchLifetime,
                       ResetFlow, EvictedResetStreamSafety, SkipClosedWindow}) {
     if (const int line = fn()) return line;

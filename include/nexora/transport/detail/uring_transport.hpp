@@ -11,6 +11,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <nexora/dispatch/completion_routes.hpp>
@@ -20,48 +21,42 @@
 #include <nexora/transport/detail/foreign_observer.hpp>
 #include <optional>
 #include <span>
+#include <thread>
 #include <uring/uring.hpp>
 #include <utility>
-
-#if !defined(NEXORA_DETAIL_HAS_LSAN)
-// The LeakSanitizer entry point is a reserved identifier; the weak declaration has to match it.
-// NOLINTNEXTLINE(bugprone-reserved-identifier,readability-identifier-naming)
-extern "C" void __lsan_ignore_object(const void*) __attribute__((weak));
-#endif
 
 namespace nexora::detail {
 struct TransportOperation {
   std::optional<IoUringSocket> socket{};
   cares::SockAddrValue address{};
   bool is_accept{false};
+  OrphanedOperation orphan{};
 };
 
-inline void IgnoreLeaked(const void* pointer) noexcept {
-  if (pointer == nullptr) return;
-#if !defined(NEXORA_DETAIL_HAS_LSAN)
-  if (__lsan_ignore_object == nullptr) return;
-#endif
-  __lsan_ignore_object(pointer);
+inline void ShutdownTransportOperation(const TransportOperation& operation) noexcept {
+  if (operation.socket && operation.socket->RawFd() >= 0) static_cast<void>(::shutdown(operation.socket->RawFd(), SHUT_RDWR));
 }
 
-inline void LeakTransportOperation(std::unique_ptr<TransportOperation> storage) noexcept {
-  if (!storage) return;
-  if (storage->socket) {
-    const auto rx = storage->socket->RxBuffer();
-    const auto tx = storage->socket->TxBuffer();
-    if (!rx.empty()) IgnoreLeaked(rx.data());
-    if (!tx.empty()) IgnoreLeaked(tx.data());
-  }
-  IgnoreLeaked(storage.release());
-}
-
-inline void CloseTransportOperation(std::unique_ptr<TransportOperation> storage) noexcept {
-  if (!storage) return;
+inline void RetireTransportOperation(std::unique_ptr<TransportOperation> storage, std::int32_t result) noexcept {
+  if (storage->is_accept && result >= 0) static_cast<void>(::close(result));
   if (storage->socket) {
     storage->socket->RequestCancel();
     while (storage->socket->InFlightOps() > 0) storage->socket->CompleteOp();
   }
-  storage.reset();
+}
+
+inline void OrphanTransportOperation(uring::UserDataToken token, std::uint64_t ring_instance,
+                                     std::unique_ptr<TransportOperation> storage) noexcept {
+  auto* operation = storage.release();
+  operation->orphan = OrphanedOperation{
+      .token = token,
+      .ring_instance = ring_instance,
+      .ref = {.owner = operation,
+              .retire = +[](void* owner, uring::UserDataToken, std::uint64_t, std::int32_t result) noexcept {
+                RetireTransportOperation(std::unique_ptr<TransportOperation>(static_cast<TransportOperation*>(owner)), result);
+                return true;
+              }}};
+  SharedParkedRegistry().Adopt(operation->orphan);
 }
 
 class ParkedOperations {
@@ -75,9 +70,9 @@ class ParkedOperations {
   ~ParkedOperations() noexcept {
     for (auto& slot : slots_) {
       if (!slot.active) continue;
-      SharedParkedRegistry().Abandon(slot.token, slot.ring_instance, slot.storage->is_accept);
+      ShutdownTransportOperation(*slot.storage);
       ++AbandonedLeaks();
-      LeakTransportOperation(std::move(slot.storage));
+      OrphanTransportOperation(slot.token, slot.ring_instance, std::move(slot.storage));
     }
   }
 
@@ -92,7 +87,6 @@ class ParkedOperations {
   // NOLINTNEXTLINE(readability-make-member-function-const) -- stock clang-tidy lacks <meta> AST member tracking.
   void Park(uring::UserDataToken token, std::uint64_t ring_instance, std::unique_ptr<TransportOperation> storage) noexcept {
     if (!storage) return;
-    if (storage->socket && storage->socket->RawFd() >= 0) static_cast<void>(::shutdown(storage->socket->RawFd(), SHUT_RDWR));
     auto& registry = SharedParkedRegistry();
     if (HasCapacity()) {
       for (auto& slot : slots_) {
@@ -107,9 +101,8 @@ class ParkedOperations {
         return;
       }
     }
-    registry.Abandon(token, ring_instance, storage->is_accept);
     ++OverflowLeaks();
-    LeakTransportOperation(std::move(storage));
+    OrphanTransportOperation(token, ring_instance, std::move(storage));
   }
 
  private:
@@ -135,8 +128,7 @@ class ParkedOperations {
       auto storage = std::move(slot.storage);
       slot = {};
       --active_count_;
-      if (storage->is_accept && result >= 0) static_cast<void>(::close(result));
-      CloseTransportOperation(std::move(storage));
+      RetireTransportOperation(std::move(storage), result);
       return true;
     }
     return false;
@@ -187,17 +179,35 @@ class UringTransport {
   void DrainCancelled(Dispatcher& dispatcher, bool closing = false) noexcept {
     if (!token_) return;
     if (closing && operation_->socket) operation_->socket->RequestCancel();
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
-    for (unsigned step = 0; token_ && step < 128; ++step) {
-      if (proactor_->Contains(*token_)) static_cast<void>(proactor_->Cancel(*token_));
-      if (proactor_->Stage() != uring::DrainStage::kRunning || std::chrono::steady_clock::now() >= deadline) break;
+    using Clock = std::chrono::steady_clock;
+    using Code = uring::UringErrorCode;
+    const auto deadline = Clock::now() + std::chrono::milliseconds(50);
+    bool cancel_submitted = false;
+    while (token_ && proactor_->Stage() == uring::DrainStage::kRunning && Clock::now() < deadline) {
+      if (!cancel_submitted && proactor_->Contains(*token_)) {
+        const auto cancel = proactor_->Cancel(*token_);
+        if (!cancel && cancel.error() != Code::kBusy && cancel.error() != Code::kAgain &&
+            cancel.error() != Code::kInterrupted && cancel.error() != Code::kSqRingFull)
+          break;
+        cancel_submitted = cancel.has_value();
+      }
       if (resolver_ != nullptr) resolver_->StepDriver();
-      auto waited = proactor_->WaitCompletions(1, std::chrono::milliseconds(1), dispatcher);
-      if (!waited && waited.error() == uring::UringErrorCode::kBusy) waited = proactor_->Tick(dispatcher);
-      if (!waited && waited.error() != uring::UringErrorCode::kTimedOut && waited.error() != uring::UringErrorCode::kNoEntry)
-        break;
+      const auto now = Clock::now();
+      if (!token_ || now >= deadline) break;
+      auto waited = proactor_->WaitCompletions(1, std::min(deadline, now + std::chrono::milliseconds(1)) - now, dispatcher);
+      if (!waited && waited.error() == Code::kBusy) {
+        waited = proactor_->Tick(dispatcher);
+        // An empty poll can precede the SQPOLL worker waking to process the cancellation.
+        if (token_ && (waited ? *waited == 0 : waited.error() == Code::kNoEntry)) {
+          std::this_thread::sleep_until(std::min(deadline, Clock::now() + std::chrono::microseconds(100)));
+        }
+      }
+      if (!waited && waited.error() != Code::kTimedOut && waited.error() != Code::kNoEntry) break;
     }
-    if (token_) ParkOperation();
+    if (!token_) return;
+    // A timed-out read or write leaves the peer's connection alone; only an abandoned socket is shut down.
+    if (closing || connecting_) ShutdownTransportOperation(*operation_);
+    ParkOperation();
   }
   [[nodiscard]] Result<std::size_t> Wait(std::uint32_t timeout_ms) noexcept {
     ForeignObserverScope dispatcher(resolver_, *this);
@@ -461,27 +471,34 @@ class UringTransport {
   }
 };
 
+// Drives the ring only while every completion it may reap has an owner: a reaped CQE cannot be put back.
 inline void DrainParkedOnProactor(uring::Proactor& proactor, cares::Resolver<>* resolver,
                                   std::size_t (*parked_fn)(const void*) noexcept, const void* ctx) noexcept {
-  struct DrainRouter {
+  struct ResolverRouter {
     cares::Resolver<>* resolver{nullptr};
-    [[nodiscard]] static bool CanRoute(std::uint8_t) noexcept { return true; }
+    [[nodiscard]] bool CanRoute(std::uint8_t id) const noexcept { return resolver != nullptr && resolver->CanRoute(id); }
     [[nodiscard]] uring::Result<void> DispatchBatch(std::span<const uring::Delivery> deliveries) const noexcept {
-      for (const auto& d : deliveries) {
-        if (RetireParked(d.completion.token, d.key.ring_instance, d.completion.result)) continue;
-        if (resolver != nullptr && resolver->CanRoute(uring::Subsystem(d.completion.token))) {
-          resolver->OnCompletions(std::span<const uring::Delivery>(&d, 1));
-        }
-      }
+      resolver->OnCompletions(deliveries);
       return {};
     }
   } router{resolver};
+  // Sibling completions go to the observer the resolver already had.
+  ForeignObserverScope scope(resolver, router);
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
   for (unsigned step = 0; step < 256 && parked_fn(ctx) != 0; ++step) {
     if (proactor.Stage() != uring::DrainStage::kRunning || std::chrono::steady_clock::now() >= deadline) break;
-    if (resolver != nullptr) resolver->StepDriver();
-    auto waited = proactor.WaitCompletions(1, std::chrono::milliseconds(2), router);
-    if (!waited && waited.error() == uring::UringErrorCode::kBusy) waited = proactor.Tick(router);
+    if (resolver == nullptr) {
+      // No observer exists, so a sibling's own driver has to reap; it retires parked tokens through the registry.
+      if (proactor.InFlight() > SharedParkedRegistry().CountOnRing(proactor.Instance())) break;
+    } else {
+      resolver->StepDriver();
+    }
+    if (scope.Error()) [[unlikely]]
+      std::abort();
+    auto waited = proactor.WaitCompletions(1, std::chrono::milliseconds(2), scope);
+    if (!waited && waited.error() == uring::UringErrorCode::kBusy) waited = proactor.Tick(scope);
+    if (scope.Error()) [[unlikely]]
+      std::abort();
     if (!waited && waited.error() != uring::UringErrorCode::kTimedOut && waited.error() != uring::UringErrorCode::kNoEntry)
       break;
   }

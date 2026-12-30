@@ -90,12 +90,19 @@ class SecureStream {
     return {};
   }
 
+  std::unexpected<Error> FailTls(Error error, detail::Deadline deadline) noexcept {
+    static_cast<void>(FlushDeadline(deadline));
+    poison_error_ = error;
+    mode_ = Mode::kFailed;
+    return std::unexpected(error);
+  }
+
   [[nodiscard]] Result<void> ReceiveCiphertext(detail::Deadline deadline) noexcept {
     auto count = transport_.ReadSome(rx_ciphertext_, detail::Remaining(deadline));
     if (!count) return std::unexpected(count.error());
     if (*count == 0) return std::unexpected(Error::FromProto(ProtoErrorCode::kTlsIoError));
     auto consumed = tls_->FeedCiphertext(std::span(rx_ciphertext_).first(*count));
-    if (!consumed) return std::unexpected(consumed.error());
+    if (!consumed) return FailTls(consumed.error(), deadline);
     if (*consumed != *count) return std::unexpected(Error::FromProto(ProtoErrorCode::kTlsIoError));
     return {};
   }
@@ -103,7 +110,7 @@ class SecureStream {
   [[nodiscard]] Result<void> Handshake(detail::Deadline deadline) noexcept {
     for (;;) {
       if (poison_error_) return std::unexpected(*poison_error_);
-      if (auto drove = tls_->DriveHandshake(); !drove) return drove;
+      if (auto drove = tls_->DriveHandshake(); !drove) return FailTls(drove.error(), deadline);
       if (auto flushed = FlushDeadline(deadline); !flushed) return flushed;
       if (tls_->IsHandshakeComplete()) return {};
       if (auto read = ReceiveCiphertext(deadline); !read) return read;
@@ -131,11 +138,11 @@ class SecureStream {
     ResetTlsState();
     return transport_.Adopt(fd);
   }
-  [[nodiscard]] Result<void> StartClient(const TlsClientConfig& config, std::string_view name,
-                                         std::uint32_t timeout_ms) noexcept {
+  [[nodiscard]] Result<void> StartClient(const TlsClientConfig& config, std::string_view name, std::uint32_t timeout_ms,
+                                         std::span<const AlpnProtocol> alpn_override = {}) noexcept {
     ResetTlsState();
     mode_ = Mode::kFailed;
-    auto session = TlsSession::CreateClient(config, name);
+    auto session = TlsSession::CreateClient(config, name, alpn_override);
     if (!session) {
       poison_error_ = session.error();
       return std::unexpected(session.error());
@@ -228,7 +235,7 @@ class SecureStream {
     const auto deadline = detail::After(timeout_ms);
     for (;;) {
       auto read = tls_->ReadPlaintext(out);
-      if (!read) return std::unexpected(read.error());
+      if (!read) return FailTls(read.error(), deadline);
       if (*read != 0) {
         if (!deferred_flush_error_ && HasPendingCiphertext()) {
           if (auto flushed = FlushDeadline(detail::After(0)); !flushed && flushed.error() != Error::Timeout()) {

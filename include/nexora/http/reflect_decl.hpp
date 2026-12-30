@@ -166,14 +166,10 @@ template <typename T>
 [[nodiscard]] constexpr Result<HeaderValueText> FormatScalarValue(const T& val) {
   HeaderValueText out{};
   if constexpr (std::is_same_v<T, std::string> || std::is_same_v<T, std::string_view> || IsHeaderText<T>::value) {
-    if (!out.TryAssign(std::string_view(val))) {
-      return std::unexpected(Error::FromProto(ProtoErrorCode::kBufferOverflow));
-    }
+    if (auto r = out.TryAssign(std::string_view(val)); !r) return std::unexpected(r.error());
     return out;
   } else if constexpr (std::is_same_v<T, bool>) {
-    if (!out.TryAssign(val ? "true" : "false")) {
-      return std::unexpected(Error::FromProto(ProtoErrorCode::kBufferOverflow));
-    }
+    if (auto r = out.TryAssign(val ? "true" : "false"); !r) return std::unexpected(r.error());
     return out;
   } else if constexpr (std::integral<T>) {
     std::array<char, 32> buf{};
@@ -196,7 +192,7 @@ template <typename T>
   } else if constexpr (IsHeaderText<T>::value) {
     if (!IsValidHeaderValue(raw)) return std::unexpected(Error::FromProto(ProtoErrorCode::kInvalidHeaderValue));
     T out{};
-    if (!out.TryAssign(raw)) return std::unexpected(Error::FromProto(ProtoErrorCode::kBufferOverflow));
+    if (auto r = out.TryAssign(raw); !r) return std::unexpected(r.error());
     return out;
   } else if constexpr (std::is_same_v<T, bool>) {
     if (raw == "true" || raw == "1") return true;
@@ -538,12 +534,18 @@ template <typename T>
       }
     } else if constexpr (detail::AnnotationCount<BodyParam, member>() > 0uz) {
       if constexpr (std::is_same_v<MemberType, Bytes>) {
-        req.body = req_struct.[:member:];
+        auto copied = req_struct.[:member:].TryClone();
+        if (!copied) return std::unexpected(copied.error());
+        req.body = std::move(*copied);
       } else if constexpr (std::is_same_v<MemberType, std::string> || std::is_same_v<MemberType, std::string_view>) {
-        req.body = Bytes::CopyFromString(req_struct.[:member:]);
+        auto copied = Bytes::TryCopyFromString(req_struct.[:member:]);
+        if (!copied) return std::unexpected(copied.error());
+        req.body = std::move(*copied);
       } else if constexpr (detail::IsStdOptional<MemberType>::value) {
         if (req_struct.[:member:].has_value()) {
-          req.body = Bytes::CopyFromString(*req_struct.[:member:]);
+          auto copied = Bytes::TryCopyFromString(*req_struct.[:member:]);
+          if (!copied) return std::unexpected(copied.error());
+          req.body = std::move(*copied);
         }
       }
     }

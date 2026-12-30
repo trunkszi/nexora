@@ -238,17 +238,17 @@ struct Head {
   return Framing{Framing::Kind::kLength, **length};
 }
 
-[[nodiscard]] inline Result<void> ValidateUpgradeFraming(const Headers<>& headers, Framing framing,
-                                                         std::size_t body_size) noexcept {
-  if (!HasToken(headers, "upgrade", "websocket")) {
-    return {};
-  }
+[[nodiscard]] inline Result<bool> ValidateUpgradeFraming(Method method, Version version, const Headers<>& headers,
+                                                         Framing framing, std::size_t body_size) noexcept {
+  if (method != Method::kGet || version != Version::kHttp11 || !HasToken(headers, "connection", "upgrade") ||
+      !HasToken(headers, "upgrade", "websocket"))
+    return false;
   const bool empty_framed =
       framing.kind == Framing::Kind::kAbsent || (framing.kind == Framing::Kind::kLength && framing.length == 0);
   if (body_size != 0 || !empty_framed) {
     return std::unexpected(Error::FromProto(ProtoErrorCode::kHttp1ParseError));
   }
-  return {};
+  return true;
 }
 
 [[nodiscard]] inline Result<void> ValidateStatusFraming(StatusCode status, Framing framing) noexcept {
@@ -286,7 +286,7 @@ struct Head {
   const std::string_view scheme_str = SchemeAsStr(default_scheme);
   constexpr std::string_view sep = "://";
   if (method == Method::kConnect) {
-    if (!AuthorityHasPort(target)) {
+    if ((host_field && !AsciiEqualsIgnoreCase(target, host)) || !AuthorityHasPort(target)) {
       return std::unexpected(Error::FromProto(ProtoErrorCode::kInvalidUri));
     }
     for (char c : target) {
@@ -312,7 +312,10 @@ struct Head {
   if (scheme != std::string_view::npos) {
     const auto scheme_text = target.substr(0, scheme);
     if (AsciiEqualsIgnoreCase(scheme_text, "http") || AsciiEqualsIgnoreCase(scheme_text, "https")) {
-      return Uri::Parse(target);
+      auto parsed = Uri::Parse(target);
+      if (parsed && host_field && !AsciiEqualsIgnoreCase(parsed->Authority(), host))
+        return std::unexpected(Error::FromProto(ProtoErrorCode::kHttp1ParseError));
+      return parsed;
     }
   }
   if (!target.starts_with('/') && !(target == "*" && method == Method::kOptions)) {
@@ -458,9 +461,50 @@ class HeadWriter {
   std::size_t len_{0};
 };
 
-template <std::size_t Cap>
+[[nodiscard]] inline bool ForbiddenTrailer(std::string_view name) noexcept {
+  constexpr std::string_view forbidden[]{"content-length",
+                                         "transfer-encoding",
+                                         "host",
+                                         "connection",
+                                         "upgrade",
+                                         "trailer",
+                                         "te",
+                                         "keep-alive",
+                                         "proxy-connection",
+                                         "authorization",
+                                         "proxy-authorization",
+                                         "proxy-authenticate",
+                                         "www-authenticate",
+                                         "cookie",
+                                         "set-cookie",
+                                         "content-encoding",
+                                         "content-type",
+                                         "content-range",
+                                         "expect",
+                                         "max-forwards",
+                                         "range",
+                                         "if-match",
+                                         "if-none-match",
+                                         "if-modified-since",
+                                         "if-unmodified-since",
+                                         "if-range",
+                                         "cache-control",
+                                         "pragma",
+                                         "age",
+                                         "date",
+                                         "expires",
+                                         "location",
+                                         "retry-after",
+                                         "vary",
+                                         "warning"};
+  for (auto field : forbidden)
+    if (AsciiEqualsIgnoreCase(name, field)) return true;
+  return false;
+}
+
+template <std::size_t Cap, std::size_t MaxHeader>
 [[nodiscard]] inline Result<BytesMut<Cap>> Assemble(std::span<const std::uint8_t> head, std::span<const std::uint8_t> body,
-                                                    Framing framing) noexcept {
+                                                    Framing framing, const Headers<>& trailers) noexcept {
   BytesMut<Cap> out;
   auto wrote = out.Append(head);
   if (!wrote.has_value()) {
@@ -490,7 +534,15 @@ template <std::size_t Cap>
         return std::unexpected(tail.error());
       }
     }
-    auto end = out.AppendString("0\r\n\r\n");
+    if (auto zero = out.AppendString("0\r\n"); !zero) return std::unexpected(zero.error());
+    if (!trailers.Empty()) {
+      for (const auto& field : trailers)
+        if (ForbiddenTrailer(field.name.View())) return std::unexpected(Error::FromProto(ProtoErrorCode::kHttp1ParseError));
+      HeadWriter<MaxHeader> fields;
+      if (auto added = fields.AddHeaders(trailers); !added) return std::unexpected(added.error());
+      if (auto added = out.Append(fields.Bytes()); !added) return std::unexpected(added.error());
+    }
+    auto end = out.AppendString("\r\n");
     if (!end.has_value()) {
       return std::unexpected(end.error());
     }

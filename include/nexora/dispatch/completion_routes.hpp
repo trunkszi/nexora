@@ -98,6 +98,27 @@ template <typename R>
   }
 }
 
+// A bool result can decline a delivery, so such targets may share one subsystem.
+template <typename R>
+concept DecliningDispatch = requires(R& route, const uring::Delivery& delivery) {
+  { route.Dispatch(delivery) } -> std::same_as<bool>;
+} || requires(R& route, const uring::Delivery& delivery) {
+  { route.Dispatch(delivery) } -> std::same_as<uring::Result<bool>>;
+} || requires(R& route, const uring::Delivery& delivery) {
+  { route.Dispatch(delivery) } -> std::same_as<Result<bool>>;
+};
+
+template <typename R>
+[[nodiscard]] constexpr bool RouteClaims(const R& route) noexcept {
+  if constexpr (requires {
+                  { route.claiming } -> std::convertible_to<bool>;
+                }) {
+    return route.claiming;
+  } else {
+    return DecliningDispatch<R>;
+  }
+}
+
 }  // namespace detail
 
 template <typename R>
@@ -122,6 +143,8 @@ struct CompletionRoute {
   OnCqeFn on_cqe{nullptr};
   StepFn step{nullptr};
   bool exclusive{true};
+  // Declines deliveries it does not own with kNoEntry, so a chain may offer them to the next route.
+  bool claiming{false};
 
   template <std::uint8_t SubsystemId>
   [[nodiscard]] static constexpr CompletionRoute Make(void* context, OnCqeFn fn) noexcept {
@@ -157,6 +180,7 @@ struct CompletionRoute {
           return true;
         },
         .exclusive = false,
+        .claiming = detail::DecliningDispatch<T>,
     };
   }
 
@@ -211,6 +235,7 @@ struct CompletionRoute {
   [[nodiscard]] static constexpr CompletionRoute BindClaiming(T* instance) noexcept {
     auto route = BindMethod<SubsystemId, T, Method>(instance);
     route.exclusive = false;
+    route.claiming = true;
     return route;
   }
 
@@ -298,19 +323,24 @@ class ChainedCompletionRoutes {
       return std::unexpected(uring::UringErrorCode::kInvalid);
     }
     std::size_t matches = 0;
-    [&]<std::size_t... Is>(std::index_sequence<Is...>) noexcept {
-      ((matches += detail::RouteAccepts(std::get<Is>(routes_), subsystem_id) ? 1U : 0U), ...);
+    bool all_claiming = true;
+    const auto count = [&](const auto& route) noexcept {
+      if (!detail::RouteAccepts(route, subsystem_id)) return;
+      ++matches;
+      all_claiming = all_claiming && detail::RouteClaims(route);
+    };
+    uring::Result<void> result = std::unexpected(uring::UringErrorCode::kNoEntry);
+    const auto offer = [&](auto& route) noexcept {
+      if (!detail::RouteAccepts(route, subsystem_id)) return false;
+      result = detail::RouteDispatchOne(route, delivery);
+      return result.has_value() || result.error() != uring::UringErrorCode::kNoEntry;
+    };
+    return [&]<std::size_t... Is>(std::index_sequence<Is...>) noexcept -> uring::Result<void> {
+      (count(std::get<Is>(routes_)), ...);
+      if (matches > 1 && !all_claiming) return std::unexpected(uring::UringErrorCode::kInvalid);
+      static_cast<void>((offer(std::get<Is>(routes_)) || ...));
+      return result;
     }(std::index_sequence_for<Routes...>{});
-    if (matches == 0) return std::unexpected(uring::UringErrorCode::kNoEntry);
-    if (matches > 1) return std::unexpected(uring::UringErrorCode::kInvalid);
-    uring::Result<void> result{};
-    [&]<std::size_t... Is>(std::index_sequence<Is...>) noexcept {
-      ((detail::RouteAccepts(std::get<Is>(routes_), subsystem_id)
-            ? static_cast<void>((result = detail::RouteDispatchOne(std::get<Is>(routes_), delivery)))
-            : static_cast<void>(0)),
-       ...);
-    }(std::index_sequence_for<Routes...>{});
-    return result;
   }
 
   [[nodiscard]] uring::Result<void> DispatchBatch(std::span<const uring::Delivery> deliveries) noexcept {
@@ -443,7 +473,7 @@ class CompletionRoutes {
 
   [[nodiscard, gnu::always_inline]] bool Accepts(std::uint8_t subsystem_id) const noexcept {
     if (subsystem_id == uring::kInternalSubsystemId || subsystem_id == uring::kMailboxSubsystemId) return false;
-    if (subsystem_id == kSocketSubsystemId && quarantine_.ActiveCount() > 0) return true;
+    if (quarantine_.HasSubsystem(subsystem_id)) return true;
     if (detail::SharedParkedRegistry().HasSubsystem(subsystem_id)) return true;
     for (std::size_t i = 0; i < count_; ++i) {
       if (routes_[i].Accepts(subsystem_id)) return true;
