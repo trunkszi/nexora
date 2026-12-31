@@ -319,6 +319,8 @@ int DropKeepsKernelWrite() noexcept {
     return 57;
   }
 
+  // Harvest the already-ready RECV completion before a submitting Drive() stages the queued ASYNC_CANCEL.
+  Consume(proactor->PollCompletions(routes));
   for (int i = 0; i < 8 && proactor->InFlight() > 0; ++i) {
     for (int p = 0; p < 3 && proactor->InFlight() > 0; ++p) {
       Consume(proactor->Drive(uring::DriveMode::kPoll, routes));
