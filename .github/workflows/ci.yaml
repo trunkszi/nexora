@@ -21,7 +21,7 @@ env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
   FULL_SUITE: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.full_suite == true) }}
   PYTHONDONTWRITEBYTECODE: '1'
-  TRUNKSZI_VCPKG_OVERLAY_REF: "5c07a2be1bc9629db1512d53253a59122d328b71"
+  TRUNKSZI_VCPKG_OVERLAY_REF: "14f176b8966934340341b2b4d278528752eda922"
 jobs:
   classify:
     runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}

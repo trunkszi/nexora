@@ -93,7 +93,7 @@ EOF
 }
 
 resolve_overlay_ports() (
-    local overlay_ref="${TRUNKSZI_VCPKG_OVERLAY_REF:-5c07a2be1bc9629db1512d53253a59122d328b71}"
+    local overlay_ref="${TRUNKSZI_VCPKG_OVERLAY_REF:-14f176b8966934340341b2b4d278528752eda922}"
     local cache_root="${TRUNKSZI_CI_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/trunkszi-ci}/vcpkg"
     local -r TRUNKSZI_VCPKG_OVERLAY_URL="https://github.com/trunkszi/vcpkg.git"
     local snapshot stage fetch_url="$TRUNKSZI_VCPKG_OVERLAY_URL"
